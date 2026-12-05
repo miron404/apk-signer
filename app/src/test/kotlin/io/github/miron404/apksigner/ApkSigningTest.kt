@@ -59,6 +59,22 @@ class ApkSigningTest {
     }
 
     @Test
+    fun `classical APK and v4 companion verify together`() {
+        val source = findDebugApk()
+        assumeTrue("No debug APK built yet", source != null)
+        val output = File(temporaryFolder.root, "signed.apk")
+        val idsig = File(temporaryFolder.root, "signed.apk.idsig")
+        identity("v4").use {
+            ApkSigningService.sign(
+                it, requireNotNull(source), output, idsig,
+                SignOptions(SignatureSchemes(v1 = false, v2 = true, v3 = true, v4 = true)),
+            )
+        }
+        val report = ApkSigningService.verify(output, idsig)
+        assertTrue(report.errors.toString(), report.verified && report.v4)
+    }
+
+    @Test
     fun `reads package metadata out of the binary manifest`() {
         val source = findDebugApk()
         assumeTrue("No debug APK built yet", source != null)
@@ -94,6 +110,26 @@ class ApkSigningTest {
         }
 
         assertEquals(expected, ApkSigningService.verify(output, null).signers.single().fingerprintSha256)
+    }
+
+    @Test
+    fun `rejects invalid signatures and stripping in official CTS vectors`() {
+        val directory = System.getenv("APKSIG_CTS_FIXTURES")?.let(::File)
+        assumeTrue("Set APKSIG_CTS_FIXTURES to the AOSP pkgsigverify fixture directory", directory != null)
+        val fixtures = requireNotNull(directory)
+        fun verify(name: String) = ApkSigningService.verify(File(fixtures, name), null,
+            minSdkOverride = 37, maxSdk = 37)
+        val valid = verify("v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk")
+        assertTrue(valid.errors.toString(), valid.verified && valid.v32)
+        for (name in listOf(
+            "v32-mldsa-invalid-sig-rsa-2048_2-v3-rsa-2048.apk",
+            "v32-mldsa-rsa-2048_2-invalid-sig-v3-rsa-2048.apk",
+            "v32-sig-stripped-v3-rsa-2048.apk",
+            "v32-diff-caps-in-lineage-v3-rsa-2048.apk",
+        )) {
+            val invalid = verify(name)
+            assertTrue("$name should fail: ${invalid.errors}", !invalid.verified && invalid.errors.isNotEmpty())
+        }
     }
 
     /** Signs the debug-build fixture, or returns null (test skipped) when there is not one. */

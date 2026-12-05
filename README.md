@@ -2,18 +2,18 @@
 
 An offline APK signing app for Android, built for GrapheneOS on Pixel hardware.
 
-It generates and stores multiple signing identities, keeps every private key sealed behind the
-Titan M2 secure element, and signs APKs on the device with Google's `apksig` (v1 through v4).
+It generates and stores signing identities in an Android Keystore–protected vault. Google's
+`apksig` signs and verifies APKs on the device, including Android's classical key rotation and
+hybrid post-quantum signature scheme.
 
 ## What it does
 
-- **Multiple signing identities.** Each one is an RSA or ECDSA key pair with a self-signed
-  certificate, generated with the platform's native provider so it takes a moment rather than
-  minutes. Both names an identity carries — the one shown in the app and the keystore alias — can
-  be changed later. Certificate metadata (CN, OU, O, L, ST, C) is entered by hand; every field left blank is
-  certified as `Unknown`, and a blank validity means 30 years — the same defaults `keytool` uses.
-  RSA 2048 is the default, matching Google's signing guidance; RSA 4096 is offered but its key
-  generation is inherently slower.
+- **Multiple signing identities.** Modern Classical defaults to RSA 3072. Legacy / Compatibility
+  defaults to RSA 2048, and RSA 4096 and ECDSA P-256/P-384 are available. Hybrid Post-Quantum
+  uses a classical baseline plus separate classical and ML-DSA-65 or ML-DSA-87 keys.
+- **Signing migration.** The identity detail screen shows certificate fingerprints and history,
+  creates a successor with Android proof of rotation, and imports and exports classical
+  `.lineage` files. The original keys stay in the vault.
 - **Random keystore passwords, sealed in hardware.** Each keystore gets a 256-bit password from the
   system CSPRNG. It is never shown and never stored in the clear: it lives inside an AES-256-GCM
   envelope whose key is a StrongBox (Titan M2) key that cannot leave the secure element.
@@ -21,17 +21,16 @@ Titan M2 secure element, and signs APKs on the device with Google's `apksig` (v1
   re-authentication interval you choose in Settings. The same interval also governs the optional
   app lock: the identity list re-locks once the app has been in the background for longer than the
   window.
-- **Signing and verification.** v1 (JAR), v2, v3 and v4 signature schemes, optional re-alignment,
-  and every result is verified with `ApkVerifier` before you are offered the file to save. An APK
-  can be picked from inside the app, opened with it from a file manager, or shared to it.
+- **Signing and verification.** v1 (JAR), v2, v3.0, v3.1, v3.2 and optional v4 `.idsig` output.
+  The app verifies the output and reports signer fingerprints, applicable SDK ranges and errors
+  before offering the APK for export. You can also verify an input APK.
 - **Bring existing keys in.** Import a keystore you already sign with — PKCS#12, JKS or BKS —
   with its password. The key and certificate are unchanged, so apps already published with it keep
   updating; only the protection around them is upgraded.
 - **Encrypted backup.** A single passphrase-protected archive (Argon2id + AES-256-GCM) moves every
-  identity to another device. Individual identities can also be exported as PKCS#12 for use with
-  `apksigner` or Gradle.
-- **No network.** The app declares no `INTERNET` permission, so the sandbox has no socket
-  capability at all.
+  identity to another device, including both hybrid keys and their lineages. Standalone
+  classical keys can also be exported as PKCS#12 for use with `apksigner` or Gradle.
+- **Offline operation.** The app declares no `INTERNET` permission and uses no network services.
 
 ## Authentication model
 
@@ -69,22 +68,48 @@ Only 32 bytes ever pass through the secure element, which matters because Strong
 bulk data. The envelope's associated data binds each blob to its identity, so sealed files cannot
 be swapped between entries.
 
-Certificate metadata is stored in cleartext next to the sealed blob. That is deliberate: it is
-exactly what every APK signed by the identity already publishes, and it lets the identity list
-render without an authentication prompt.
+Public certificate metadata is readable without authentication. Migrated identities write their
+metadata and encrypted contents in a single atomic record. Existing identities remain readable
+in their original format. StrongBox wraps the data key. The APK signing keys are used in process
+memory after authentication.
+
+## Signing compatibility
+
+| Android API | APK signature used for updates |
+| --- | --- |
+| Below 24 | v1, if enabled and supported by the APK and key |
+| 24–27 | v2 or v1, signed with the original classical key |
+| 28–32 | v3.0 with the original classical key |
+| 33–36 | v3.1 with the rotated classical key, or v3.0 with the original key |
+| 37+ | v3.2 with both hybrid signers when configured. Classical APKs use v3.1 or v3.0. |
+
+The APK's own minimum SDK still determines where it can install. v4 is an optional companion for
+incremental installation of classical APKs. The normal APK carries the signing certificates and proof of rotation.
+
+For an installed app, check the original certificate, Android range, signature permissions and
+shared UID before rollout. See the [migration guide](POST_QUANTUM_MIGRATION.md).
 
 ## Building
 
 The project builds with Gradle and the Android Gradle Plugin; CI runs on GitHub Actions
 (`.github/workflows/build.yml`) and uploads both the debug and release APKs.
 
-```
+Use JDK 17 or 21 and install these Android SDK packages. The build verifies the SHA-256 of
+the official Build Tools 37 `apksigner.jar` and packages only the `com.android.apksig` classes.
+The app compiles and targets API 35 with Android 13 as its runtime minimum.
+
+```sh
+sdkmanager "platforms;android-35" "build-tools;35.0.0" "build-tools;37.0.0" "platform-tools"
 ./gradlew :app:assembleDebug
-./gradlew :app:testDebugUnitTest
+./gradlew :app:testDebugUnitTest :app:lintDebug
+./gradlew :app:connectedDebugAndroidTest
 ```
 
 The end-to-end signing test uses the debug APK as its fixture, so run `assembleDebug` first; it is
-skipped otherwise.
+skipped otherwise. To run the official invalid-signature and stripping vectors as well, set
+`APKSIG_CTS_FIXTURES` to a checkout's
+[`hostsidetests/appsecurity/res/pkgsigverify`](https://android.googlesource.com/platform/cts/+/refs/heads/android17-release/hostsidetests/appsecurity/res/pkgsigverify/)
+directory and rerun the unit tests.
 
 ### Release signing
 

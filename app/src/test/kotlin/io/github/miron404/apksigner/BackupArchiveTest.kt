@@ -118,8 +118,8 @@ class BackupArchiveTest {
     fun `downgraded kdf parameters are rejected`() {
         val passphrase = "a long enough passphrase".toCharArray()
         val archive = BackupArchive.create(listOf(sampleIdentity("zeta")), passphrase.copyOf())
-        // Bytes 9..12 are the big-endian Argon2 memory cost. Nudging it to a value that is
-        // still in range proves the header is bound by the GCM tag rather than merely sanity checked.
+        // Bytes 9..12 are the big-endian Argon2 memory cost. Format 1 supports the
+        // parameters emitted by the app, so a changed header is rejected before derivation.
         archive[12] = 1
 
         assertThrows(BackupDecryptionException::class.java) {

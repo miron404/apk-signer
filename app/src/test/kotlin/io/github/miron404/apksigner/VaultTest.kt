@@ -1,9 +1,12 @@
 package io.github.miron404.apksigner
 
 import io.github.miron404.apksigner.core.Aead
+import io.github.miron404.apksigner.core.ApkSigningService
 import io.github.miron404.apksigner.core.AuthPolicy
+import io.github.miron404.apksigner.core.BackupArchive
 import io.github.miron404.apksigner.core.Bc
 import io.github.miron404.apksigner.core.DistinguishedName
+import io.github.miron404.apksigner.core.IdentityMeta
 import io.github.miron404.apksigner.core.KeyAlgorithm
 import io.github.miron404.apksigner.core.KeyMaterial
 import io.github.miron404.apksigner.core.KeyWrapper
@@ -11,8 +14,12 @@ import io.github.miron404.apksigner.core.KeystoreEntry
 import io.github.miron404.apksigner.core.MasterKeyState
 import io.github.miron404.apksigner.core.MasterKeyStore
 import io.github.miron404.apksigner.core.NewIdentityRequest
+import io.github.miron404.apksigner.core.SignOptions
+import io.github.miron404.apksigner.core.SignatureSchemes
+import io.github.miron404.apksigner.core.SigningMigration
 import io.github.miron404.apksigner.core.UNKNOWN
 import io.github.miron404.apksigner.core.Vault
+import io.github.miron404.apksigner.core.VerificationReport
 import io.github.miron404.apksigner.core.VaultSettings
 import io.github.miron404.apksigner.core.WrappedKey
 import kotlinx.coroutines.test.runTest
@@ -24,6 +31,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.BeforeClass
 import org.junit.Rule
@@ -36,13 +44,15 @@ private class FakeKeyStore : MasterKeyStore {
     val keys = mutableMapOf<String, ByteArray>()
     private val policies = mutableMapOf<String, AuthPolicy>()
     private var counter = 0
+    private val hardware = mutableMapOf<String, Boolean>()
+    var failWrap = false
 
     /** Set to make the next create() behave like a device without a secure element. */
     var strongBox = true
 
     override fun state(alias: String) = MasterKeyState(
         exists = keys.containsKey(alias),
-        strongBoxBacked = strongBox,
+        strongBoxBacked = hardware[alias] == true,
         policy = policies[alias] ?: AuthPolicy.DEFAULT,
     )
 
@@ -51,15 +61,17 @@ private class FakeKeyStore : MasterKeyStore {
     override fun create(alias: String, policy: AuthPolicy): Boolean {
         keys[alias] = Aead.newKey()
         policies[alias] = policy
+        hardware[alias] = strongBox
         return strongBox
     }
 
     override fun wrapper(alias: String, policy: AuthPolicy): KeyWrapper = object : KeyWrapper {
-        override val isHardwareBacked = strongBox
+        override val isHardwareBacked = hardware[alias] == true
 
         private fun key() = keys[alias] ?: error("Master key $alias is missing")
 
         override suspend fun wrap(aad: ByteArray, plaintext: ByteArray): WrappedKey {
+            check(!failWrap) { "Interrupted before sealing" }
             val (iv, ciphertext) = Aead.encrypt(key(), aad, plaintext)
             return WrappedKey(iv, ciphertext)
         }
@@ -71,6 +83,7 @@ private class FakeKeyStore : MasterKeyStore {
     override fun delete(alias: String) {
         keys.remove(alias)
         policies.remove(alias)
+        hardware.remove(alias)
     }
 
     override fun deleteOrphans(keep: Set<String>) {
@@ -415,6 +428,176 @@ class VaultTest {
 
         assertFalse(vault.ensureMasterKey())
         assertFalse(vault.state().strongBoxBacked)
+    }
+
+    @Test
+    fun `classical rotation verifies RSA-4096 and ECDSA with classical compatibility`() = runTest {
+        val source = signingFixture()
+        vault.ensureMasterKey()
+        val original = vault.create(request("rsa").copy(algorithm = KeyAlgorithm.RSA_2048))
+        for (algorithm in listOf(KeyAlgorithm.RSA_4096, KeyAlgorithm.EC_P256)) {
+            val successor = vault.rotate(original, algorithm)
+            val output = signMigration(source, original, successor)
+            checkSigner(output, 21, original.fingerprintSha256)
+            checkSigner(output, 28, original.fingerprintSha256)
+            checkSigner(output, 32, original.fingerprintSha256)
+            for (sdk in 33..37) {
+                val report = checkSigner(output, sdk, successor.fingerprintSha256)
+                assertTrue(report.v31)
+                val lineage = requireNotNull(report.lineage)
+                assertFalse(lineage.getSignerCapabilities(lineage.certificatesInLineage.first()).hasRollback())
+            }
+        }
+        assertTrue(vault.list().contains(original))
+    }
+
+    @Test
+    fun `both ML-DSA parameter sets sign and verify with the native hybrid scheme`() = runTest {
+        val source = signingFixture()
+        vault.ensureMasterKey()
+        val original = vault.create(request("baseline").copy(algorithm = KeyAlgorithm.RSA_2048))
+        val modern = vault.rotate(original, KeyAlgorithm.EC_P256)
+        for ((fallback, algorithm, pq) in listOf(
+            Triple(original, KeyAlgorithm.EC_P256, KeyAlgorithm.ML_DSA_65),
+            Triple(modern, KeyAlgorithm.RSA_3072, KeyAlgorithm.ML_DSA_87),
+        )) {
+            val migrated = vault.rotate(fallback, algorithm, pq)
+            val hybrid = migrated.migration!!.postQuantum!!
+            assertEquals(pq.label, hybrid.algorithm)
+            val output = signMigration(source, original, migrated, fallback.takeUnless { it == original })
+            checkSigner(output, 32, original.fingerprintSha256)
+            for (sdk in 33..36) assertFalse(checkSigner(output, sdk, fallback.fingerprintSha256).v32)
+            val report = checkSigner(output, 37, hybrid.fingerprint)
+            assertTrue(report.v32)
+            assertEquals(setOf(migrated.fingerprintSha256, hybrid.fingerprint),
+                report.schemeSigners.filter { it.scheme.startsWith("v3.2") }.map { it.signer!!.fingerprintSha256 }.toSet())
+        }
+    }
+
+    @Test
+    fun `hybrid backup restores history and keys under a different vault master key`() = runTest {
+        vault.ensureMasterKey()
+        val original = vault.create(request("new"))
+        val migrated = vault.rotate(original, KeyAlgorithm.RSA_3072, KeyAlgorithm.ML_DSA_65)
+        val pass = "backup-only-test-password".toCharArray()
+        val archive = vault.open(original).use { old ->
+            vault.open(migrated).use { latest -> BackupArchive.create(listOf(old, latest), pass) }
+        }
+        val destination = Vault(temporaryFolder.newFolder("restored"), FakeKeyStore(), FakeSettings())
+        destination.ensureMasterKey()
+        BackupArchive.open(archive, pass).forEach { portable ->
+            portable.use { assertTrue(destination.restore(it, overwrite = false)) }
+        }
+        destination.open(migrated).use { portable ->
+            val migration = portable.migration!!
+            assertEquals(migrated.migration, SigningMigration.describe(
+                SigningMigration.read(migration.lineage), SigningMigration.read(migration.pqLineage!!),
+            ))
+        }
+        assertTrue(destination.list().contains(original))
+    }
+
+    @Test
+    fun `interruption before rotation commit keeps original and can be retried`() = runTest {
+        vault.ensureMasterKey()
+        val original = vault.create(request("original"))
+        val diskBefore = File(root, original.id + ".key").readBytes()
+        keyStore.failWrap = true
+        assertThrows(IllegalStateException::class.java) {
+            kotlinx.coroutines.runBlocking { vault.rotate(original, KeyAlgorithm.EC_P384) }
+        }
+        val restarted = Vault(root, keyStore, settings)
+        restarted.repair()
+        assertEquals(listOf(original), restarted.list())
+        assertArrayEquals(diskBefore, File(root, original.id + ".key").readBytes())
+        keyStore.failWrap = false
+        assertEquals(original.fingerprintSha256, restarted.rotate(original, KeyAlgorithm.EC_P384).migration!!.rootFingerprint)
+    }
+
+    @Test
+    fun `StrongBox rekey refuses security downgrade`() = runTest {
+        vault.ensureMasterKey()
+        val original = vault.create(request("protected"))
+        val alias = settings.masterKeyAlias
+        keyStore.strongBox = false
+        assertThrows(io.github.miron404.apksigner.core.VaultLockedException::class.java) {
+            kotlinx.coroutines.runBlocking { vault.rekey(AuthPolicy(30, true)) }
+        }
+        assertEquals(alias, settings.masterKeyAlias)
+        assertTrue(vault.open(original).use { it.pkcs12.isNotEmpty() })
+    }
+
+    @Test
+    fun `lineage import rejects a different root and an unrelated terminal certificate`() = runTest {
+        vault.ensureMasterKey()
+        val original = vault.create(request("one"))
+        val unrelated = vault.create(request("unrelated"))
+        val successor = vault.rotate(original, KeyAlgorithm.EC_P384)
+        vault.open(successor).use { portable ->
+            val bytes = portable.migration!!.lineage
+            assertThrows(IllegalArgumentException::class.java) {
+                kotlinx.coroutines.runBlocking { vault.importLineage(successor, unrelated.fingerprintSha256, bytes) }
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                kotlinx.coroutines.runBlocking { vault.importLineage(unrelated, original.fingerprintSha256, bytes) }
+            }
+        }
+    }
+
+    @Test
+    fun `imports a classical lineage and retains it after rekey`() = runTest {
+        vault.ensureMasterKey()
+        val original = vault.create(request("original"))
+        val successor = vault.rotate(original, KeyAlgorithm.EC_P384)
+        val transferred = Vault(temporaryFolder.newFolder("transfer"), FakeKeyStore(), FakeSettings())
+        transferred.ensureMasterKey()
+        vault.open(original).use { assertTrue(transferred.restore(it, overwrite = false)) }
+        val imported = vault.open(successor).use { portable ->
+            val key = KeyMaterial.readPkcs12(portable.pkcs12, portable.keystorePassword, successor.alias)
+            val identity = requireNotNull(transferred.importKeystore(
+                KeystoreEntry(successor.alias, key.privateKey, key.chain),
+            ))
+            val fingerprint = original.fingerprintSha256.replace(":", "").lowercase()
+            transferred.importLineage(identity, fingerprint, portable.migration!!.lineage)
+        }
+        assertEquals(successor.migration, imported.migration)
+        transferred.rekey(AuthPolicy(30, true))
+        assertTrue(transferred.open(imported).use { it.migration != null })
+    }
+
+    private fun signingFixture(): File {
+        val fixture = File("build/outputs/apk/debug").listFiles()?.firstOrNull { it.extension == "apk" }
+        assumeTrue("Build the debug APK first", fixture != null)
+        return requireNotNull(fixture)
+    }
+
+    private suspend fun signMigration(
+        source: File,
+        original: IdentityMeta,
+        migrated: IdentityMeta,
+        fallback: IdentityMeta? = null,
+    ): File {
+        val output = File(temporaryFolder.root, "${migrated.id}.apk")
+        vault.unlock(migrated).use { identity ->
+            vault.unlock(original).use { root ->
+                fallback?.let { vault.unlock(it) }.use { previous ->
+                    ApkSigningService.sign(
+                        identity, source, output, null,
+                        SignOptions(SignatureSchemes(v1 = true, v2 = true, v3 = true, v4 = false),
+                            minSdkOverride = 21),
+                        root, previous,
+                    )
+                }
+            }
+        }
+        return output
+    }
+
+    private fun checkSigner(apk: File, sdk: Int, fingerprint: String): VerificationReport {
+        val report = ApkSigningService.verify(apk, null, minSdkOverride = sdk, maxSdk = sdk)
+        assertTrue("API $sdk: ${report.errors}", report.verified)
+        assertEquals("API $sdk", fingerprint, report.signers.single().fingerprintSha256)
+        return report
     }
 
     companion object {

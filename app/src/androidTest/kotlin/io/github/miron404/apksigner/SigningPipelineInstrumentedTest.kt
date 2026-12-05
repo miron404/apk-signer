@@ -9,7 +9,10 @@ import io.github.miron404.apksigner.core.DistinguishedName
 import io.github.miron404.apksigner.core.IdentityMeta
 import io.github.miron404.apksigner.core.KeyAlgorithm
 import io.github.miron404.apksigner.core.KeyMaterial
+import io.github.miron404.apksigner.core.MigrationMaterial
 import io.github.miron404.apksigner.core.NewIdentityRequest
+import io.github.miron404.apksigner.core.SelfUpdate
+import io.github.miron404.apksigner.core.SigningMigration
 import io.github.miron404.apksigner.core.SignOptions
 import io.github.miron404.apksigner.core.SignatureSchemes
 import io.github.miron404.apksigner.core.UnlockedIdentity
@@ -105,6 +108,53 @@ class SigningPipelineInstrumentedTest {
 
         assertEquals(context.packageName, info.packageName)
         assertTrue(info.minSdkVersion >= 33)
+    }
+
+    @Test
+    fun verifiesHybridSigningWithAndroidProviders() {
+        val source = File(context.applicationInfo.sourceDir)
+        val output = File(workDir, "hybrid.apk")
+        identity(KeyAlgorithm.RSA_2048).use { root ->
+            identity(KeyAlgorithm.EC_P256).use { classical ->
+                identity(KeyAlgorithm.ML_DSA_65).use { pq ->
+                    fun load(identity: UnlockedIdentity) = KeyMaterial.readPkcs12(
+                        identity.pkcs12, identity.keystorePassword, identity.meta.alias,
+                    )
+                    val baseline = load(root)
+                    val pqKey = load(pq)
+                    val classicalLineage = SigningMigration.extend(baseline, load(classical), null)
+                    val pqLineage = SigningMigration.extend(baseline, pqKey, null)
+                    val profile = SigningMigration.describe(
+                        SigningMigration.read(classicalLineage), SigningMigration.read(pqLineage),
+                    )
+                    val pqStore = KeyMaterial.writePkcs12(
+                        classical.meta.alias, pqKey.privateKey, pqKey.chain.first(), classical.keystorePassword,
+                    )
+                    UnlockedIdentity(
+                        classical.meta.copy(migration = profile), classical.keystorePassword.copyOf(),
+                        classical.pkcs12.copyOf(), MigrationMaterial(classicalLineage, pqLineage, pqStore),
+                    ).use { hybrid ->
+                        ApkSigningService.sign(
+                            hybrid, source, output, null,
+                            SignOptions(SignatureSchemes(v1 = false, v2 = true, v3 = true, v4 = false)),
+                            root = root,
+                        )
+                    }
+                    val report = ApkSigningService.verify(output, null, minSdkOverride = 37, maxSdk = 37)
+                    assertTrue(report.errors.joinToString(), report.verified && report.v32)
+                    assertEquals(pq.meta.fingerprintSha256, report.signers.single().fingerprintSha256)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun installedCertificateMatchesTheSignerOnThisDevice() {
+        val sdk = android.os.Build.VERSION.SDK_INT
+        val apk = File(context.applicationInfo.sourceDir)
+        val report = ApkSigningService.verify(apk, null, minSdkOverride = sdk, maxSdk = sdk)
+        assertTrue(report.errors.toString(), report.verified)
+        assertEquals(report.signers.single().fingerprintSha256, SelfUpdate(context).installed().fingerprint)
     }
 
     private fun request(algorithm: KeyAlgorithm) = NewIdentityRequest(

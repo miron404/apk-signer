@@ -15,7 +15,7 @@ an authentication prompt.
 ## What the design defends against
 
 **Offline attack on the device's storage.** Sealed identity files are AES-256-GCM ciphertext. The
-data key is wrapped by a StrongBox key that never leaves the secure element, so a copy of
+data key is wrapped by a non-exportable Android Keystore key, preferably StrongBox, so a copy of
 `/data/data/io.github.miron404.apksigner` is inert on any other machine, and inert on this one
 without a successful user authentication.
 
@@ -34,18 +34,15 @@ would only cause `UserNotAuthenticatedException`. This is the reason the window 
 sealed blob cannot be moved from one identity's slot to another's, and a stale blob cannot be
 replayed under a different entry.
 
-**Hostile input from other apps.** The launcher activity also accepts an APK through `ACTION_VIEW`
-and `ACTION_SEND`. Both filters are narrowed to the APK media type, and the handler ignores any URI
-that is not `content://`, so the app cannot be pointed at its own storage and only ever acts on a
-grant the sender made deliberately. An incoming APK is parsed and copied, nothing more; producing a
-signature from it still requires the user to choose an identity and authenticate. What this does
-not prevent is a person being talked into signing something they did not inspect — see the note on
-malicious payloads below.
+**Hostile input from other apps.** The launcher accepts APKs from a file picker, `ACTION_VIEW`
+or `ACTION_SEND`. External intents must identify a `content://` URI. The app copies the input into
+its private cache, bounds its size and parses its manifest. Signing requires the user to choose an
+identity and unlock its key.
 
-**Exfiltration by the app itself.** There is no `INTERNET` permission in the manifest, so the app's
-sandbox has no network capability. A compromise of the app can misuse keys locally but cannot send
-them anywhere. Combined with `allowBackup="false"` and the empty data-extraction rules, nothing
-leaves the device except through a file the user explicitly saves.
+**Offline operation.** The app has no `INTERNET` permission, and Android backup and device
+transfer exclude its stored data. Documents providers handle files the user imports and exports.
+The threat model assumes the Android OS and the app process are trusted while handling
+authenticated private key material.
 
 **Shoulder-surfing and screenshot capture.** The activity sets `FLAG_SECURE`, which also blanks the
 recents thumbnail. The optional app lock covers the UI whenever the app has been in the background
@@ -110,8 +107,8 @@ problem, and it is the reason StrongBox is preferred over the TEE.
 | Backup encryption | AES-256-GCM, header authenticated as associated data |
 | PKCS#12 export | PBES2 / AES-256-CBC, PBKDF2-HMAC-SHA256, 600,000 iterations, SHA-256 MAC |
 | PKCS#12 inside the vault | same, at 10,000 iterations — see below |
-| Signing keys | RSA 2048/3072/4096 or ECDSA P-256/P-384 |
-| Certificate signature | SHA-256 or SHA-512 with RSA; SHA-256/384 with ECDSA |
+| Signing keys | RSA 2048/3072/4096, ECDSA P-256/P-384, ML-DSA-65/87 in v3.2 |
+| Certificate signature | SHA-256/512 with RSA, SHA-256/384 with ECDSA, ML-DSA for PQ certificates |
 
 The keystore held inside the vault uses a much lower PBKDF2 cost than an export does. Its password
 is 256 bits of CSPRNG output, so there is no guessing attack for a KDF to slow down, and the file is
@@ -119,11 +116,35 @@ already sealed in the hardware-backed envelope; charging 600,000 rounds there wo
 every create, sign and export while buying nothing. Exports, whose passphrase a human chooses, keep
 the full cost.
 
-Randomness comes from a single `SecureRandom` seeded by the kernel. The full BouncyCastle provider
-replaces Android's stripped-down `BC` at startup, because the platform build omits the PKCS#12
-writer and certificate builder this app needs. It is used only for those parts: key generation and
-signature operations go to the platform provider, which on Android is BoringSSL through Conscrypt
-and is orders of magnitude faster than BouncyCastle's Java implementation on ART.
+Randomness comes from a single system `SecureRandom`. Bouncy Castle 1.87 handles PKCS#12,
+ASN.1, Argon2id and ML-DSA. Classical key generation uses the platform provider. The official
+SDK Build Tools 37 library handles APK signing block construction, proof of rotation,
+content digest verification and the v3.2 stripping attributes.
+
+## Signing policy and backup compatibility
+
+- v3.1 rotation takes effect from API 33. The historical signing key remains necessary for
+  older devices. Generated lineages retain installed-data and auth capabilities. Shared UID,
+  signature permissions and rollback are disabled for predecessor certificates by default.
+  Classical lineage imports preserve capabilities and reject chains that grant rollback or
+  lack installed-data capability.
+- v3.2 uses disjoint classical and ML-DSA key pairs with identical preceding signing
+  histories. The SDK verifies both signatures and enforces the signed SDK range in the
+  classical fallback blocks. Below API 37, the selected signature is classical.
+- A classical compromise can let an attacker sign software for installations that still
+  trust that key or compete to establish a new lineage. Rotation is preventive and cannot
+  undo past exposure. RSA and ECDSA provide classical protection.
+- The `AKS1` envelope and Argon2id parameters remain compatible with existing backups.
+  The `AKR1` record commits the migrated identity's public metadata and sealed material
+  together. Version 1 backups stay readable. Version 2 adds lineage and hybrid material.
+  Previous releases reject version 2 backups.
+- Imports check file sizes, declared ZIP expansion, certificate/key correspondence and
+  encoded lengths before committing material. The app processes ZIP entries in place
+  and never extracts them as filesystem paths. Backing up a large vault requires enough
+  memory to hold the decrypted working copy.
+- Authentication protects reading and sealing keys. A compromised process after
+  authentication may access signing material in memory. StrongBox protects the AES
+  master key. RSA, ECDSA and ML-DSA signing run in the app process.
 
 ## Reporting
 
