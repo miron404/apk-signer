@@ -5,11 +5,9 @@ import com.android.apksig.ApkVerifier
 import com.android.apksig.KeyConfig
 import com.android.apksig.SigningCertificateLineage
 import com.android.apksig.apk.ApkUtils
-import com.android.apksig.internal.util.DelegatingX509Certificate
 import com.android.apksig.util.DataSources
 import java.io.File
 import java.io.RandomAccessFile
-import java.security.PublicKey
 import java.security.cert.X509Certificate
 import java.util.zip.ZipFile
 
@@ -116,6 +114,7 @@ object ApkSigningService {
         root: UnlockedIdentity? = null,
         fallback: UnlockedIdentity? = null,
     ) {
+        ApksigCertificates.install()
         require(options.schemes.v1 || options.schemes.v2 || options.schemes.v3) {
             "Select at least one APK signature scheme"
         }
@@ -200,6 +199,7 @@ object ApkSigningService {
         maxSdk: Int? = null,
     ): VerificationReport {
         val info = inspect(apk)
+        ApksigCertificates.install()
         val builder = ApkVerifier.Builder(apk)
             .setMinCheckedPlatformVersion(minSdkOverride ?: info.minSdkVersion)
         maxSdk?.let(builder::setMaxCheckedPlatformVersion)
@@ -255,22 +255,8 @@ object ApkSigningService {
         val material = KeyMaterial.readPkcs12(encoded, keystorePassword, meta.alias)
         SigningMigration.assertCertificate(material.chain.first(), fingerprint)
         KeyMaterial.requireMatchingKey(material.privateKey, material.chain.first(), postQuantum)
-        val chain = if (postQuantum) listOf(ApksigMlDsaCertificate(material.chain.first())) else material.chain
+        val chain = if (postQuantum) material.chain.map(ApksigCertificates::normalise) else material.chain
         return ApkSigner.SignerConfig.Builder(meta.alias, KeyConfig.Jca(material.privateKey), chain)
-    }
-
-    /**
-     * The SDK chooses v3.2 algorithms by the JCA name "ML-DSA". BouncyCastle reports the parameter
-     * set as the key name. Preserve the original SPKI and certificate bytes for the SDK.
-     */
-    private class ApksigMlDsaCertificate(certificate: X509Certificate) : DelegatingX509Certificate(certificate) {
-        private val key = object : PublicKey {
-            private val delegate = certificate.publicKey
-            override fun getAlgorithm() = "ML-DSA"
-            override fun getFormat() = delegate.format
-            override fun getEncoded() = delegate.encoded
-        }
-        override fun getPublicKey(): PublicKey = key
     }
 
     private fun ApkVerifier.Result.V3SchemeSignerInfo.report(scheme: String) =

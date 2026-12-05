@@ -70,6 +70,7 @@ object SigningMigration {
 
     fun read(bytes: ByteArray): SigningCertificateLineage {
         require(bytes.size in 1..MAX_LINEAGE_BYTES) { "Invalid signing lineage size" }
+        ApksigCertificates.install()
         val lineage = SigningCertificateLineage.readFromBytes(bytes)
         require(lineage.size() in 2..MAX_GENERATIONS) { "Expected a signing lineage with 2–32 certificates" }
         require(bytes.contentEquals(lineage.bytes)) { "Invalid or non-canonical lineage encoding" }

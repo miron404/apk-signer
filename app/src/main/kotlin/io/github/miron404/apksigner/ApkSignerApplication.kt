@@ -3,6 +3,7 @@ package io.github.miron404.apksigner
 import android.app.Application
 import android.content.Context
 import io.github.miron404.apksigner.core.AppSettings
+import io.github.miron404.apksigner.core.ApksigCertificates
 import io.github.miron404.apksigner.core.Bc
 import io.github.miron404.apksigner.core.MasterKey
 import io.github.miron404.apksigner.core.SystemAuthenticator
@@ -27,6 +28,7 @@ class ApkSignerApplication : Application() {
         // Android's built-in "BC" provider is a stripped subset; swap in the full build before any
         // crypto runs so PKCS#12 writing and certificate building resolve to it.
         Bc.install()
+        ApksigCertificates.install()
         container = AppContainer(this)
         // Finish any rekey that a previous run was interrupted mid-way through.
         runCatching { container.vault.repair() }
