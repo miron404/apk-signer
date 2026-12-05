@@ -35,10 +35,11 @@ jobs:
 
       - name: Configure release signing
         env:
-          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
-          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
-          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
-          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          # Branch builds and pull requests use the disposable CI key below.
+          SIGNING_KEYSTORE_B64: ${{ github.ref == 'refs/heads/main' && secrets.SIGNING_KEYSTORE_B64 || '' }}
+          SIGNING_KEYSTORE_PASSWORD: ${{ github.ref == 'refs/heads/main' && secrets.SIGNING_KEYSTORE_PASSWORD || '' }}
+          SIGNING_KEY_ALIAS: ${{ github.ref == 'refs/heads/main' && secrets.SIGNING_KEY_ALIAS || '' }}
+          SIGNING_KEY_PASSWORD: ${{ github.ref == 'refs/heads/main' && secrets.SIGNING_KEY_PASSWORD || '' }}
         run: |
           if [ -z "$SIGNING_KEYSTORE_B64" ]; then
             # No secrets: mint a throwaway key so the release APK is a real release build that can
