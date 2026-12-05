@@ -30,8 +30,10 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Install Android SDK Build Tools 37
-        run: sdkmanager "build-tools;35.0.0" "build-tools;37.0.0" "platforms;android-35"
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: platform-tools build-tools;35.0.0 build-tools;37.0.0 platforms;android-35
 
       - name: Configure release signing
         env:
@@ -127,8 +129,10 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Install Android SDK Build Tools 37
-        run: sdkmanager "build-tools;35.0.0" "build-tools;37.0.0" "platforms;android-35"
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: platform-tools build-tools;35.0.0 build-tools;37.0.0 platforms;android-35
 
       - name: Enable KVM
         run: |
