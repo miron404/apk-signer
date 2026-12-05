@@ -58,7 +58,7 @@ object JksKeystore {
                 throw KeystoreReadException("Unsupported JKS version $version")
             }
             val count = input.readInt()
-            if (count < 0) throw KeystoreReadException("Malformed keystore")
+            if (count < 0 || count > input.available() / 14) throw KeystoreReadException("Malformed keystore")
 
             val factory = CertificateFactory.getInstance("X.509")
             val entries = mutableListOf<KeystoreEntry>()
@@ -84,13 +84,13 @@ object JksKeystore {
     ): KeystoreEntry {
         val alias = input.readUTF()
         input.readLong() // creation date
-        val protectedKey = ByteArray(input.readInt()).also { input.readFully(it) }
+        val protectedKey = input.readSizedBytes()
 
         val chainLength = input.readInt()
-        if (chainLength <= 0) throw KeystoreReadException("Entry '$alias' has no certificate")
+        if (chainLength <= 0 || chainLength > input.available() / 4) throw KeystoreReadException("Entry '$alias' has no certificate")
         val chain = (0 until chainLength).map {
             if (version == 2) input.readUTF() // certificate type, always X.509 in practice
-            val encoded = ByteArray(input.readInt()).also { bytes -> input.readFully(bytes) }
+            val encoded = input.readSizedBytes()
             factory.generateCertificate(ByteArrayInputStream(encoded)) as X509Certificate
         }
 
@@ -103,11 +103,21 @@ object JksKeystore {
         return KeystoreEntry(alias, privateKey, chain)
     }
 
+    private fun DataInputStream.boundedLength(): Int {
+        val length = readInt()
+        if (length < 0 || length > available()) throw KeystoreReadException("Invalid keystore entry size")
+        return length
+    }
+
+    private fun DataInputStream.readSizedBytes(): ByteArray =
+        ByteArray(boundedLength()).also { readFully(it) }
+
     private fun skipCertificate(input: DataInputStream, version: Int) {
         input.readUTF()
         input.readLong()
         if (version == 2) input.readUTF()
-        input.skipBytes(input.readInt())
+        val length = input.boundedLength()
+        if (input.skipBytes(length) != length) throw EOFException("Keystore certificate is truncated")
     }
 
     /**

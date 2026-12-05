@@ -10,12 +10,16 @@ import io.github.miron404.apksigner.core.AuthCancelledException
 import io.github.miron404.apksigner.core.AuthPolicy
 import io.github.miron404.apksigner.core.BackupArchive
 import io.github.miron404.apksigner.core.IdentityMeta
+import io.github.miron404.apksigner.core.KeyAlgorithm
 import io.github.miron404.apksigner.core.KeyMaterial
+import io.github.miron404.apksigner.core.SelfUpdate
+import io.github.miron404.apksigner.core.SigningMigration
 import io.github.miron404.apksigner.core.MasterKeyState
 import io.github.miron404.apksigner.core.NewIdentityRequest
 import io.github.miron404.apksigner.core.PortableIdentity
 import io.github.miron404.apksigner.core.SystemAuthenticator
 import io.github.miron404.apksigner.core.wipe
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,6 +37,7 @@ data class VaultUiState(
     val promptPending: Boolean = false,
     /** An APK handed to the app from outside, waiting to be picked up by the signing screen. */
     val incomingApk: Uri? = null,
+    val installedFingerprint: String? = null,
     val busy: String? = null,
     val message: String? = null,
     val error: String? = null,
@@ -43,6 +48,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     private val container = application.container
     private val vault = container.vault
     private val settings = container.settings
+    private val selfUpdate = SelfUpdate(application)
 
     private val _state = MutableStateFlow(VaultUiState())
     val state: StateFlow<VaultUiState> = _state.asStateFlow()
@@ -65,6 +71,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 identities = vault.list(),
                 masterKey = vault.state(),
                 lockOnLaunch = settings.lockOnLaunch,
+                installedFingerprint = runCatching { selfUpdate.installed().fingerprint }.getOrNull(),
             )
         }
     }
@@ -137,20 +144,23 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.Default) { runCatching { KeyMaterial.warmUp() } }
     }
 
-    fun createIdentity(request: NewIdentityRequest, onCreated: () -> Unit) =
+    fun createIdentity(request: NewIdentityRequest, hybrid: KeyAlgorithm?, onCreated: () -> Unit) =
         run("Generating ${request.algorithm.label} key") {
             val started = SystemClock.elapsedRealtime()
             val strongBox = prepareMasterKey()
-            val meta = vault.create(request)
+            val meta = try {
+                if (hybrid == null) vault.create(request) else vault.createHybrid(request, hybrid)
+            } finally {
+                refresh()
+            }
             val seconds = (SystemClock.elapsedRealtime() - started) / 1000.0
-            refresh()
             onCreated()
             _state.update {
                 it.copy(
                     message = "Created ${meta.label} in %.1fs; ".format(seconds) + if (strongBox) {
                         "sealed by the secure element"
                     } else {
-                        "no secure element, sealed by the TEE"
+                        "sealed by a TEE-backed master key"
                     }
                 )
             }
@@ -167,15 +177,71 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteIdentity(meta: IdentityMeta) = run("Deleting") {
+        confirmSensitiveOperation("Delete signing identity", meta.fingerprintSha256)
+        vault.open(meta).close()
         vault.delete(meta.id)
         refresh()
         _state.update { it.copy(message = "Deleted ${meta.label}") }
     }
 
+    fun rotateIdentity(
+        meta: IdentityMeta,
+        algorithm: KeyAlgorithm,
+        hybrid: KeyAlgorithm?,
+        expectedFingerprint: String,
+        selfUpdateConfirmed: Boolean,
+        onCreated: (String) -> Unit,
+    ) = run("Creating signing lineage") {
+        require(SigningMigration.matchesFingerprint(expectedFingerprint, meta.fingerprintSha256)) {
+            "Enter the source certificate fingerprint to confirm the migration"
+        }
+        val installed = runCatching { selfUpdate.installed() }.getOrNull()
+        if (meta.label.equals("selfupdate", ignoreCase = true) || selfUpdateConfirmed ||
+            installed?.fingerprint == meta.fingerprintSha256
+        ) {
+            require(selfUpdateConfirmed && installed?.fingerprint == meta.fingerprintSha256) {
+                "Self-update migration requires the current installed certificate and a backup confirmation"
+            }
+            val floor = if (hybrid == null) SigningMigration.CLASSICAL_SDK else SigningMigration.HYBRID_SDK
+            require(android.os.Build.VERSION.SDK_INT >= floor) { "This device requires API $floor to switch keys" }
+        }
+        confirmSensitiveOperation("Rotate signing key", meta.fingerprintSha256)
+        val successor = vault.rotate(meta, algorithm, hybrid)
+        refresh()
+        onCreated(successor.id)
+    }
+
+    fun importLineage(meta: IdentityMeta, source: Uri, expectedRoot: String) = run("Importing signing lineage") {
+        require(expectedRoot.isNotBlank())
+        confirmSensitiveOperation("Attach signing lineage", meta.fingerprintSha256)
+        val updated = vault.importLineage(meta, expectedRoot,
+            readFromUri(source, SigningMigration.MAX_LINEAGE_BYTES))
+        refresh()
+        _state.update { it.copy(message = "Imported lineage for ${updated.label}") }
+    }
+
+    fun exportLineage(meta: IdentityMeta, target: Uri, postQuantum: Boolean) = run("Exporting signing lineage") {
+        vault.open(meta).use { portable ->
+            val migration = requireNotNull(portable.migration)
+            writeToUri(target, if (postQuantum) requireNotNull(migration.pqLineage) else migration.lineage)
+        }
+        _state.update { it.copy(message = "Exported signing lineage") }
+    }
+
+    private suspend fun confirmSensitiveOperation(title: String, fingerprint: String) {
+        container.authenticator.authenticate(
+            crypto = null,
+            title = title,
+            subtitle = fingerprint.take(29),
+            allowDeviceCredential = vault.state().policy.allowDeviceCredential,
+        )
+    }
+
     /** Writes a PKCS#12 protected by a passphrase the user chooses, for use with other tooling. */
     fun exportKeystore(meta: IdentityMeta, target: Uri, passphrase: CharArray) =
-        run("Exporting keystore") {
+        run("Exporting keystore", onFinish = passphrase::wipe) {
             try {
+                confirmSensitiveOperation("Export signing key", meta.fingerprintSha256)
                 vault.open(meta).use { portable ->
                     val material = KeyMaterial.readPkcs12(
                         portable.pkcs12,
@@ -191,8 +257,11 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                             iterations = KeyMaterial.EXPORT_KDF_ITERATIONS,
                         )
                     }
-                    writeToUri(target, encoded)
-                    encoded.wipe()
+                    try {
+                        writeToUri(target, encoded)
+                    } finally {
+                        encoded.wipe()
+                    }
                 }
                 _state.update { it.copy(message = "Exported ${meta.alias}.p12") }
             } finally {
@@ -202,11 +271,12 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- backup -------------------------------------------------------------------------------
 
-    fun exportBackup(target: Uri, passphrase: CharArray) = run("Encrypting backup") {
+    fun exportBackup(target: Uri, passphrase: CharArray) = run("Encrypting backup", onFinish = passphrase::wipe) {
         val metas = vault.list()
         if (metas.isEmpty()) error("There is nothing to back up")
         val portables = mutableListOf<PortableIdentity>()
         try {
+            confirmSensitiveOperation("Export encrypted vault backup", "Includes private signing keys")
             metas.forEach { portables += vault.open(it) }
             val archive = withContext(Dispatchers.Default) {
                 BackupArchive.create(portables, passphrase)
@@ -220,41 +290,43 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importBackup(source: Uri, passphrase: CharArray, overwrite: Boolean) =
-        run("Decrypting backup") {
+        run("Decrypting backup", onFinish = passphrase::wipe) {
             val bytes = readFromUri(source)
-            val portables = withContext(Dispatchers.Default) {
-                BackupArchive.open(bytes, passphrase)
+            val portables = try {
+                withContext(Dispatchers.Default) { BackupArchive.open(bytes, passphrase) }
+            } finally {
+                bytes.wipe()
             }
             try {
+                if (overwrite) confirmSensitiveOperation("Overwrite matching vault identities", "Restore backup")
                 prepareMasterKey()
                 var added = 0
                 var skipped = 0
                 portables.forEach { portable ->
                     if (vault.restore(portable, overwrite)) added++ else skipped++
                 }
-                refresh()
-                _state.update {
-                    it.copy(
-                        message = "Imported $added identities" +
-                            if (skipped > 0) ", skipped $skipped already present" else ""
-                    )
-                }
+                _state.update { it.copy(message = "Imported $added identities, skipped $skipped") }
             } finally {
                 portables.forEach { it.close() }
-                bytes.wipe()
-                passphrase.wipe()
+                refresh()
             }
         }
 
     /** Imports every signing key from a keystore the user made elsewhere. */
     fun importKeystore(source: Uri, storePassword: CharArray, keyPassword: CharArray) =
-        run("Reading keystore") {
+        run("Reading keystore", onFinish = {
+            storePassword.wipe()
+            keyPassword.wipe()
+        }) {
             try {
-                val bytes = readFromUri(source)
-                val entries = withContext(Dispatchers.Default) {
-                    KeyMaterial.readKeystoreEntries(bytes, storePassword, keyPassword)
+                val bytes = readFromUri(source, KeyMaterial.MAX_IMPORT_BYTES)
+                val entries = try {
+                    withContext(Dispatchers.Default) {
+                        KeyMaterial.readKeystoreEntries(bytes, storePassword, keyPassword)
+                    }
+                } finally {
+                    bytes.wipe()
                 }
-                bytes.wipe()
                 if (entries.isEmpty()) error("That keystore holds no signing keys")
 
                 prepareMasterKey()
@@ -271,8 +343,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } finally {
-                storePassword.wipe()
-                keyPassword.wipe()
+                refresh()
             }
         }
 
@@ -299,10 +370,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
      * a replacement and re-seals the vault against it.
      */
     fun applyPolicy(policy: AuthPolicy) = run("Re-keying vault") {
-        settings.desiredPolicy = policy
         if (vault.state().exists) {
             vault.rekey(policy)
         } else {
+            settings.desiredPolicy = policy
             prepareMasterKey()
         }
         refresh()
@@ -320,15 +391,22 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- plumbing -----------------------------------------------------------------------------
 
-    private fun run(busy: String, block: suspend () -> Unit) = viewModelScope.launch {
+    private fun run(busy: String, onFinish: () -> Unit = {}, block: suspend () -> Unit) = viewModelScope.launch {
+        if (_state.value.busy != null) {
+            onFinish()
+            return@launch
+        }
         _state.update { it.copy(busy = busy, error = null, message = null) }
         try {
             block()
         } catch (_: AuthCancelledException) {
             _state.update { it.copy(error = "Authentication cancelled") }
-        } catch (throwable: Throwable) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (throwable: Exception) {
             _state.update { it.copy(error = throwable.message ?: throwable.javaClass.simpleName) }
         } finally {
+            onFinish()
             _state.update { it.copy(busy = null) }
         }
     }
@@ -339,13 +417,16 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             ?: error("Could not open the destination for writing")
     }
 
-    private suspend fun readFromUri(uri: Uri): ByteArray = withContext(Dispatchers.IO) {
+    private suspend fun readFromUri(uri: Uri, limit: Int = BackupArchive.MAX_ARCHIVE_BYTES): ByteArray = withContext(Dispatchers.IO) {
         getApplication<Application>().contentResolver.openInputStream(uri)
             ?.use { stream ->
                 // Read one byte past the limit rather than slurping the whole stream and checking
                 // afterwards, so an oversized file cannot exhaust memory first.
-                val bytes = stream.readNBytes(BackupArchive.MAX_ARCHIVE_BYTES + 1)
-                if (bytes.size > BackupArchive.MAX_ARCHIVE_BYTES) error("File is too large")
+                val bytes = stream.readNBytes(limit + 1)
+                if (bytes.size > limit) {
+                    bytes.wipe()
+                    error("File is too large")
+                }
                 bytes
             }
             ?: error("Could not open the file")

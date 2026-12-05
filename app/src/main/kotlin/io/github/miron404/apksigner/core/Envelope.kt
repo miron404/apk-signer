@@ -16,8 +16,8 @@ import java.nio.ByteBuffer
  *
  *     magic "AKS1" (4) | flags (1) | wrapIv (1+n) | wrappedDek (2+n) | bodyIv (1+n) | body (4+n)
  *
- * Everything up to and including `wrappedDek` is authenticated as additional data on the body, and
- * the header prefix plus the caller's context is authenticated on the wrap. A stored blob is
+ * The header and caller's context are authenticated on both layers. The wrapping tag protects the
+ * DEK, and only that DEK can authenticate the body. A stored blob is
  * therefore bound both to this app's master key and to the identity it belongs to, so blobs cannot
  * be swapped between entries.
  */
@@ -55,12 +55,18 @@ object Envelope {
         val magic = buffer.take(MAGIC.size)
         require(magic.contentEquals(MAGIC)) { "Not an APK Signer envelope" }
         val flags = buffer.byte().toInt()
+        require(flags == 0 || flags == FLAG_HARDWARE_BACKED) { "Unsupported envelope flags" }
+        require(flags == 0 || wrapper.isHardwareBacked) { "Envelope requires a StrongBox-backed key" }
         val header = MAGIC + byteArrayOf(flags.toByte())
 
         val wrapIv = buffer.take(buffer.byte().toInt() and 0xFF)
         val wrappedDek = buffer.take(buffer.short.toInt() and 0xFFFF)
         val bodyIv = buffer.take(buffer.byte().toInt() and 0xFF)
         val body = buffer.take(buffer.int)
+
+        require(wrapIv.size == Aead.IV_SIZE_BYTES && bodyIv.size == Aead.IV_SIZE_BYTES)
+        require(wrappedDek.size == Aead.KEY_SIZE_BYTES + Aead.TAG_SIZE_BITS / 8)
+        require(body.size >= Aead.TAG_SIZE_BITS / 8 && !buffer.hasRemaining())
 
         val dek = wrapper.unwrap(header + context, wrapIv, wrappedDek)
         return try {

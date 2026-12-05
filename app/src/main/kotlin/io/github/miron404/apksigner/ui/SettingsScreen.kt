@@ -194,11 +194,17 @@ fun SettingsScreen(model: VaultViewModel, onBack: () -> Unit) {
                     when {
                         !state.masterKey.exists -> "not created yet"
                         state.masterKey.strongBoxBacked -> "StrongBox secure element"
-                        else -> "TEE (no StrongBox on this device)"
+                        else -> "TEE-backed Android Keystore"
                     },
                 )
                 KeyValueRow("Re-authenticate", formatDuration(policy.timeoutSeconds))
                 KeyValueRow("Identities", state.identities.size.toString())
+            }
+
+            SectionCard("Signing migration") {
+                Text("Open an identity to rotate its signing key or attach a certificate lineage. " +
+                    "Back up the vault before migrating. The master key protects stored signing keys, " +
+                    "which the app uses in memory during signing.")
             }
 
             SectionCard("Import an existing keystore") {

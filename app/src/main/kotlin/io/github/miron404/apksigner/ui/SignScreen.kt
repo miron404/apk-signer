@@ -35,6 +35,8 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,7 +62,8 @@ fun SignScreen(vaultModel: VaultViewModel, signModel: SignViewModel, onBack: () 
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri: Uri? -> uri?.let(signModel::saveIdsig) }
 
-    LaunchedEffect(vault.incomingApk) {
+    LaunchedEffect(vault.incomingApk, state.busy) {
+        if (state.busy != null) return@LaunchedEffect
         vault.incomingApk?.let { uri ->
             signModel.loadApk(uri)
             vaultModel.consumeIncomingApk()
@@ -69,6 +72,26 @@ fun SignScreen(vaultModel: VaultViewModel, signModel: SignViewModel, onBack: () 
 
     val selected = vault.identities.firstOrNull { it.id == state.selectedIdentityId }
     val busy = state.busy != null
+    var confirmSigning by remember { mutableStateOf(false) }
+    if (confirmSigning && selected != null) {
+        val self = state.selfUpdate
+        ConfirmDialog(
+            title = if (self) "Sign APK Signer's update?" else "Sign with a rotated identity?",
+            body = if (self) {
+                "Keep a verified encrypted backup before proceeding. APK Signer checks the installed certificate, " +
+                    "version code, and the output's update lineage for this device. Install the result as an update."
+            } else {
+                "The APK will use the selected lineage. Check the original certificate and supported Android versions " +
+                    "before distributing the update."
+            },
+            confirmLabel = if (self) "Backed up · sign update" else "Sign update",
+            onConfirm = {
+                confirmSigning = false
+                signModel.sign(selected, selfUpdateConfirmed = self)
+            },
+            onDismiss = { confirmSigning = false },
+        )
+    }
 
     Scaffold(
         topBar = {
@@ -85,7 +108,7 @@ fun SignScreen(vaultModel: VaultViewModel, signModel: SignViewModel, onBack: () 
         // Pinned rather than placed in the scrolling content: Scaffold stacks the snackbar above
         // the bottom bar, so transient feedback can never sit on top of the primary action.
         bottomBar = {
-            if (state.signedReady) {
+            if (state.signedReady && !busy) {
                 Surface(tonalElevation = 3.dp) {
                     Column(
                         Modifier
@@ -129,6 +152,7 @@ fun SignScreen(vaultModel: VaultViewModel, signModel: SignViewModel, onBack: () 
                     // back to application/octet-stream depends on which provider serves the
                     // listing, so a media-type filter hides real APKs in some folders. The file is
                     // parsed after selection anyway, which is a stricter check than its extension.
+                    enabled = !busy,
                     onClick = { pickApk.launch(arrayOf("*/*")) },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(state.sourceName ?: "Choose an APK") }
@@ -167,6 +191,7 @@ fun SignScreen(vaultModel: VaultViewModel, signModel: SignViewModel, onBack: () 
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         RadioButton(
+                            enabled = !busy,
                             selected = identity.id == state.selectedIdentityId,
                             onClick = { signModel.selectIdentity(identity.id) },
                         )
@@ -192,10 +217,15 @@ fun SignScreen(vaultModel: VaultViewModel, signModel: SignViewModel, onBack: () 
                     SchemeChip("v2", state.schemes.v2) {
                         signModel.setSchemes(state.schemes.copy(v2 = it))
                     }
-                    SchemeChip("v3", state.schemes.v3) {
-                        signModel.setSchemes(state.schemes.copy(v3 = it))
+                    if (selected?.migration == null) {
+                        SchemeChip("v3", state.schemes.v3) {
+                            signModel.setSchemes(state.schemes.copy(v3 = it))
+                        }
+                    } else {
+                        SchemeChip("v3 / v3.1", selected = true, enabled = false) {}
                     }
-                    SchemeChip("v4", state.schemes.v4) {
+                    val canUseV4 = selected?.migration?.postQuantum == null
+                    SchemeChip("v4", state.schemes.v4 && canUseV4, enabled = canUseV4) {
                         signModel.setSchemes(state.schemes.copy(v4 = it))
                     }
                 }
@@ -214,7 +244,14 @@ fun SignScreen(vaultModel: VaultViewModel, signModel: SignViewModel, onBack: () 
                     }
                     Switch(checked = state.realign, onCheckedChange = signModel::setRealign)
                 }
-                if (state.schemes.v4) {
+                selected?.migration?.let { profile ->
+                    Text(if (profile.postQuantum != null) {
+                        "API 37 and later use v3.2 with ${profile.postQuantum.algorithm}. Earlier Android releases use classical signatures."
+                    } else {
+                        "API 33 and later use the rotated classical key. Earlier releases use the original key."
+                    })
+                }
+                if (state.schemes.v4 && selected?.migration?.postQuantum == null) {
                     Text(
                         "v4 writes a separate .idsig file that must travel with the APK.",
                         style = MaterialTheme.typography.labelSmall,
@@ -225,25 +262,53 @@ fun SignScreen(vaultModel: VaultViewModel, signModel: SignViewModel, onBack: () 
 
             Button(
                 enabled = !busy && selected != null && state.apkInfo != null,
-                onClick = { selected?.let(signModel::sign) },
+                onClick = {
+                    selected?.let {
+                        if (state.selfUpdate || it.migration != null) confirmSigning = true
+                        else signModel.sign(it)
+                    }
+                },
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("Sign") }
 
+            OutlinedButton(
+                enabled = !busy && state.apkInfo != null,
+                onClick = { signModel.verifyInput() },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Verify input APK") }
+
             state.report?.let { report ->
                 SectionCard(
-                    if (report.verified) "Signed and verified" else "Verification failed"
+                    when {
+                        state.signedReady -> "Signed and verified"
+                        report.verified -> "Input APK verified"
+                        else -> "Verification failed"
+                    }
                 ) {
                     KeyValueRow(
                         "Schemes",
                         listOfNotNull(
                             "v1".takeIf { report.v1 },
                             "v2".takeIf { report.v2 },
-                            "v3".takeIf { report.v3 },
+                            "v3.0".takeIf { report.v3 },
+                            "v3.1".takeIf { report.v31 },
+                            "v3.2".takeIf { report.v32 },
                             "v4".takeIf { report.v4 },
                         ).joinToString(", ").ifEmpty { "none" },
                     )
-                    report.signers.forEach { signer ->
-                        LabeledValue(signer.subject, signer.fingerprintSha256, monospace = true)
+                    if (report.v32) Text("Both hybrid signers verified on the reported Android API range.")
+                    report.schemeSigners.forEach { entry ->
+                        val range = entry.minSdk?.let { min ->
+                            val max = entry.maxSdk?.takeIf { it != Int.MAX_VALUE }?.toString() ?: "latest"
+                            val preview = if (entry.targetsDevelopmentRelease) " (API $min preview)" else ""
+                            val productionMin = if (entry.targetsDevelopmentRelease) min + 1 else min
+                            " · API $productionMin–$max$preview"
+                        }.orEmpty()
+                        LabeledValue(entry.scheme + range, entry.signer?.fingerprintSha256 ?: "Unavailable", monospace = true)
+                        entry.errors.forEach {
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                        }
+                        entry.warnings.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
                     }
                     report.errors.forEach {
                         Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
@@ -263,6 +328,6 @@ fun SignScreen(vaultModel: VaultViewModel, signModel: SignViewModel, onBack: () 
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SchemeChip(label: String, selected: Boolean, onChange: (Boolean) -> Unit) {
-    FilterChip(selected = selected, onClick = { onChange(!selected) }, label = { Text(label) })
+private fun SchemeChip(label: String, selected: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
+    FilterChip(selected = selected, enabled = enabled, onClick = { onChange(!selected) }, label = { Text(label) })
 }

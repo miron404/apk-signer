@@ -1,6 +1,8 @@
 package io.github.miron404.apksigner.core
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -16,6 +18,26 @@ import java.util.UUID
 private data class SealedIdentity(
     val keystorePassword: String,
     val pkcs12: String,
+    val migration: StoredMigration? = null,
+)
+
+@Serializable
+internal data class StoredMigration(
+    val lineage: String,
+    val pqLineage: String? = null,
+    val pqPkcs12: String? = null,
+) {
+    fun decode() = MigrationMaterial(
+        Base64.getDecoder().decode(lineage),
+        pqLineage?.let(Base64.getDecoder()::decode),
+        pqPkcs12?.let(Base64.getDecoder()::decode),
+    )
+}
+
+internal fun MigrationMaterial.encode() = StoredMigration(
+    Base64.getEncoder().encodeToString(lineage),
+    pqLineage?.let(Base64.getEncoder()::encodeToString),
+    pqPkcs12?.let(Base64.getEncoder()::encodeToString),
 )
 
 /** Everything needed to re-create an identity elsewhere. Used by backup and by restore. */
@@ -23,10 +45,12 @@ class PortableIdentity(
     val meta: IdentityMeta,
     val keystorePassword: CharArray,
     val pkcs12: ByteArray,
+    val migration: MigrationMaterial? = null,
 ) : AutoCloseable {
     override fun close() {
         keystorePassword.wipe()
         pkcs12.wipe()
+        migration?.close()
     }
 }
 
@@ -69,11 +93,17 @@ class Vault(
 ) {
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
     private val root = root.apply { mkdirs() }
+    private val mutations = Mutex()
+
+    @Serializable
+    private data class Record(val version: Int, val meta: IdentityMeta, val envelope: String)
+
 
     /** Resumes an interrupted rekey and clears stray state. Safe to call repeatedly. */
     fun repair() {
         val pending = settings.pendingMasterKeyAlias
         if (pending != null) {
+            if (!masterKey.exists(pending)) throw VaultLockedException("Pending vault key is missing")
             root.listFiles { file -> file.name.endsWith(STAGED_SUFFIX) }?.forEach { staged ->
                 val target = File(root, staged.name.removeSuffix(STAGED_SUFFIX))
                 // No copying fallback: a half-copied blob is unreadable under either key. Left
@@ -104,24 +134,77 @@ class Vault(
     }
 
     /** Creates the master key on first use. Returns whether it landed in the secure element. */
-    fun ensureMasterKey(): Boolean {
-        settings.masterKeyAlias?.let { alias ->
-            if (masterKey.exists(alias)) return masterKey.state(alias).strongBoxBacked
+    suspend fun ensureMasterKey(): Boolean = mutations.withLock {
+        repair()
+        val existing = settings.masterKeyAlias
+        if (existing != null && masterKey.exists(existing)) return@withLock masterKey.state(existing).strongBoxBacked
+        if (root.listFiles { file -> file.name.endsWith(KEY_SUFFIX) }.orEmpty().isNotEmpty()) {
+            throw VaultLockedException("The master key is missing. Restore a backup in a separate installation.")
         }
         val alias = masterKey.newAlias()
         val strongBox = masterKey.create(alias, settings.desiredPolicy)
         settings.masterKeyAlias = alias
         masterKey.deleteOrphans(setOf(alias))
-        return strongBox
+        strongBox
     }
 
     fun list(): List<IdentityMeta> =
-        root.listFiles { file -> file.name.endsWith(META_SUFFIX) }
+        root.listFiles { file -> file.name.endsWith(KEY_SUFFIX) }
             .orEmpty()
-            .mapNotNull { file -> runCatching { json.decodeFromString<IdentityMeta>(file.readText()) }.getOrNull() }
+            .mapNotNull { file -> runCatching { readMeta(file.name.removeSuffix(KEY_SUFFIX)) }.getOrNull() }
             .sortedBy { it.label.lowercase() }
 
-    suspend fun create(request: NewIdentityRequest): IdentityMeta = withContext(Dispatchers.Default) {
+    private fun readMeta(id: String): IdentityMeta {
+        val file = keyFile(id)
+        val record = file.inputStream().use { stream ->
+            if (stream.readNBytes(RECORD_MAGIC.size).contentEquals(RECORD_MAGIC)) {
+                decodeRecord(stream.readNBytes(MAX_KEY_FILE + 1), id)
+            } else null
+        }
+        val meta = record?.meta ?: json.decodeFromString<IdentityMeta>(File(root, id + META_SUFFIX).readText())
+        require(meta.id == id)
+        return meta
+    }
+
+    private fun keyFile(id: String): File {
+        require(UUID.fromString(id).toString() == id) { "Invalid vault identity ID" }
+        return File(root, id + KEY_SUFFIX)
+    }
+
+    private fun decodeRecord(bytes: ByteArray, id: String): Record {
+        require(bytes.size <= MAX_KEY_FILE) { "Vault record is too large" }
+        val record = json.decodeFromString<Record>(bytes.decodeToString(throwOnInvalidSequence = true))
+        require(record.version == 1 && record.meta.id == id && record.meta.migration != null) {
+            "Unsupported vault record"
+        }
+        return record
+    }
+
+    private fun persistEnvelope(file: File, meta: IdentityMeta?, envelope: ByteArray) {
+        if (meta?.migration == null) {
+            file.writeBytesAtomically(envelope)
+        } else {
+            val record = Record(1, meta, Base64.getEncoder().encodeToString(envelope))
+            val encoded = json.encodeToString(record).toByteArray(Charsets.UTF_8)
+            require(encoded.size <= MAX_KEY_FILE) { "Vault record is too large" }
+            file.writeBytesAtomically(RECORD_MAGIC + encoded)
+        }
+    }
+
+    private fun decodeKeyFile(file: File, id: String): Pair<ByteArray, IdentityMeta?> =
+        file.inputStream().use { stream ->
+            val prefix = stream.readNBytes(RECORD_MAGIC.size)
+            val contents = stream.readNBytes(MAX_KEY_FILE + 1)
+            require(contents.size <= MAX_KEY_FILE) { "Vault record is too large" }
+            if (!prefix.contentEquals(RECORD_MAGIC)) return prefix + contents to null
+            val record = decodeRecord(contents, id)
+            Base64.getDecoder().decode(record.envelope) to record.meta
+        }
+
+    suspend fun create(request: NewIdentityRequest): IdentityMeta = mutations.withLock { createClassical(request) }
+
+    private suspend fun createClassical(request: NewIdentityRequest): IdentityMeta = withContext(Dispatchers.Default) {
+        require(!request.algorithm.postQuantum) { "ML-DSA requires a hybrid signing identity" }
         val material = KeyMaterial.generate(request)
         val password = KeyMaterial.randomKeystorePassword()
         try {
@@ -137,8 +220,12 @@ class Vault(
                 alias = alias,
                 certificate = material.certificate,
             )
-            store(meta, password, pkcs12)
-            meta
+            try {
+                store(meta, password, pkcs12)
+                meta
+            } finally {
+                pkcs12.wipe()
+            }
         } finally {
             password.wipe()
         }
@@ -154,15 +241,16 @@ class Vault(
      *
      * Returns null when an identity with the same certificate is already present.
      */
-    suspend fun importKeystore(entry: KeystoreEntry): IdentityMeta? {
+    suspend fun importKeystore(entry: KeystoreEntry): IdentityMeta? = mutations.withLock {
         val certificate = entry.certificate
         val fingerprint = KeyMaterial.fingerprintSha256(certificate)
-        if (list().any { it.fingerprintSha256 == fingerprint }) return null
+        if (list().any { it.fingerprintSha256 == fingerprint }) return@withLock null
 
         val password = KeyMaterial.randomKeystorePassword()
-        return try {
+        try {
             val alias = entry.alias.ifBlank { UNKNOWN }
             val pkcs12 = withContext(Dispatchers.Default) {
+                KeyMaterial.requireMatchingKey(entry.privateKey, certificate)
                 KeyMaterial.writePkcs12(alias, entry.privateKey, certificate, password)
             }
             val meta = metaFor(label = alias, alias = alias, certificate = certificate)
@@ -198,53 +286,144 @@ class Vault(
     }
 
     /** Adds an identity that came from a backup archive, keeping its original key and certificate. */
-    suspend fun restore(portable: PortableIdentity, overwrite: Boolean): Boolean {
-        if (!overwrite && File(root, portable.meta.id + META_SUFFIX).exists()) return false
-        store(portable.meta, portable.keystorePassword, portable.pkcs12)
-        return true
+    suspend fun restore(portable: PortableIdentity, overwrite: Boolean): Boolean = mutations.withLock {
+        val meta = portable.meta
+        val key = keyFile(meta.id)
+        if (key.exists()) {
+            if (!overwrite) return@withLock false
+            val current = readMeta(meta.id)
+            require(current.fingerprintSha256 == meta.fingerprintSha256) {
+                "Backup identity ID belongs to a different certificate"
+            }
+            require(current.migration == null || current.migration == meta.migration) {
+                "Backup would replace existing signing history"
+            }
+        }
+        withContext(Dispatchers.Default) { validate(portable) }
+        store(meta, portable.keystorePassword, portable.pkcs12, portable.migration)
+        true
     }
 
-    /**
-     * Renames an identity.
-     *
-     * Changing only the display label rewrites cleartext metadata and costs nothing. Changing the
-     * keystore alias has to rewrite the keystore itself, which means unsealing it and therefore
-     * authenticating; the key and its certificate are carried over untouched, so the identity a
-     * signature proves does not change. Blank input keeps the current value.
-     */
-    suspend fun rename(meta: IdentityMeta, label: String, alias: String): IdentityMeta {
-        val newLabel = label.trim().ifEmpty { meta.label }
-        val newAlias = alias.trim().ifEmpty { meta.alias }
-        if (newLabel == meta.label && newAlias == meta.alias) return meta
+    /** Creates a new, separately stored generation. The prior identity stays usable. */
+    suspend fun rotate(
+        source: IdentityMeta,
+        algorithm: KeyAlgorithm,
+        hybrid: KeyAlgorithm? = null,
+    ): IdentityMeta = mutations.withLock { rotateLocked(source, algorithm, hybrid) }
 
-        if (newAlias == meta.alias) {
-            val updated = meta.copy(label = newLabel)
-            withContext(Dispatchers.IO) { writeMeta(updated) }
-            return updated
-        }
-
-        return open(meta).use { portable ->
-            val material = KeyMaterial.readPkcs12(
-                portable.pkcs12,
-                portable.keystorePassword,
-                meta.alias,
-            )
-            val updated = meta.copy(label = newLabel, alias = newAlias)
-            val pkcs12 = withContext(Dispatchers.Default) {
-                KeyMaterial.writePkcs12(
-                    alias = newAlias,
-                    privateKey = material.privateKey,
-                    certificate = material.chain.first(),
-                    password = portable.keystorePassword,
+    private suspend fun rotateLocked(
+        source: IdentityMeta,
+        algorithm: KeyAlgorithm,
+        hybrid: KeyAlgorithm?,
+    ): IdentityMeta {
+        require(!algorithm.postQuantum && (hybrid == null || hybrid.postQuantum))
+        require(source.migration?.postQuantum == null) { "Migration from a hybrid identity is unavailable" }
+        return openLocked(source).use { previous ->
+            withContext(Dispatchers.Default) {
+                val current = KeyMaterial.readPkcs12(previous.pkcs12, previous.keystorePassword, previous.meta.alias)
+                SigningMigration.assertCertificate(current.chain.first(), source.fingerprintSha256)
+                val label = source.label + if (hybrid == null) " (rotated)" else " (hybrid)"
+                val request = NewIdentityRequest(label, source.alias, source.dn, DEFAULT_VALIDITY_YEARS, algorithm)
+                val next = KeyMaterial.generate(request)
+                val lineage = SigningMigration.extend(
+                    current, LoadedKeyMaterial(next.keyPair.private, listOf(next.certificate)),
+                    previous.migration?.lineage,
                 )
+                val pq = hybrid?.let { KeyMaterial.generate(request.copy(algorithm = it)) }
+                val pqLineage = pq?.let {
+                    SigningMigration.extend(
+                        current, LoadedKeyMaterial(it.keyPair.private, listOf(it.certificate)),
+                        previous.migration?.lineage,
+                    )
+                }
+                val profile = SigningMigration.describe(
+                    SigningMigration.read(lineage), pqLineage?.let(SigningMigration::read),
+                )
+                val password = KeyMaterial.randomKeystorePassword()
+                try {
+                    val pkcs12 = KeyMaterial.writePkcs12(request.alias, next.keyPair.private, next.certificate, password)
+                    try {
+                        val pqPkcs12 = pq?.let {
+                            KeyMaterial.writePkcs12(request.alias, it.keyPair.private, it.certificate, password)
+                        }
+                        MigrationMaterial(lineage, pqLineage, pqPkcs12).use { migration ->
+                            val meta = metaFor(label, request.alias, next.certificate).copy(migration = profile)
+                            store(meta, password, pkcs12, migration)
+                            meta
+                        }
+                    } finally {
+                        pkcs12.wipe()
+                    }
+                } finally {
+                    password.wipe()
+                }
             }
-            try {
-                store(updated, portable.keystorePassword, pkcs12)
-            } finally {
-                pkcs12.wipe()
+        }
+    }
+
+    suspend fun createHybrid(request: NewIdentityRequest, hybrid: KeyAlgorithm): IdentityMeta = mutations.withLock {
+        val fallback = createClassical(request.copy(label = request.label.ifBlank { request.dn.withDefaults().commonName } +
+            " (fallback)"))
+        rotateLocked(fallback, request.algorithm, hybrid)
+    }
+
+    suspend fun importLineage(meta: IdentityMeta, expectedRoot: String, bytes: ByteArray) = mutations.withLock {
+        val lineage = SigningMigration.read(bytes)
+        val profile = SigningMigration.describe(lineage)
+        require(SigningMigration.matchesFingerprint(expectedRoot, profile.rootFingerprint)) {
+            "Lineage root differs from the confirmed certificate"
+        }
+        require(list().any { it.fingerprintSha256 == profile.rootFingerprint && it.migration == null }) {
+            "Import the original signing identity first"
+        }
+        require(profile.history.last().fingerprint == meta.fingerprintSha256) {
+            "Lineage must end with the selected identity's certificate"
+        }
+        openLocked(meta).use { portable ->
+            require(portable.migration == null || portable.migration.lineage.contentEquals(bytes)) {
+                "This identity already has a different signing lineage"
             }
+            val updated = portable.meta.copy(migration = profile)
+            store(updated, portable.keystorePassword, portable.pkcs12, MigrationMaterial(bytes))
             updated
         }
+    }
+
+    /** Renames the label and, when requested, the alias of every key in the identity. */
+    suspend fun rename(meta: IdentityMeta, label: String, alias: String): IdentityMeta = mutations.withLock {
+        val current = readMeta(meta.id)
+        val newLabel = label.trim().ifEmpty { current.label }
+        val newAlias = alias.trim().ifEmpty { current.alias }
+        val updated = current.copy(label = newLabel, alias = newAlias)
+        if (updated == current) return@withLock current
+        if (newAlias == current.alias) {
+            withContext(Dispatchers.IO) {
+                if (current.migration == null) writeMeta(updated)
+                else persistEnvelope(keyFile(current.id), updated, decodeKeyFile(keyFile(current.id), current.id).first)
+            }
+            return@withLock updated
+        }
+
+        openLocked(current).use { portable ->
+            withContext(Dispatchers.Default) {
+                fun renameKey(encoded: ByteArray): ByteArray {
+                    val material = KeyMaterial.readPkcs12(encoded, portable.keystorePassword, current.alias)
+                    return KeyMaterial.writePkcs12(newAlias, material.privateKey, material.chain.first(),
+                        portable.keystorePassword)
+                }
+                val pkcs12 = renameKey(portable.pkcs12)
+                try {
+                    val old = portable.migration
+                    val migration = old?.let {
+                        MigrationMaterial(it.lineage, it.pqLineage, it.pqPkcs12?.let(::renameKey))
+                    }
+                    migration.use { store(updated, portable.keystorePassword, pkcs12, it) }
+                } finally {
+                    pkcs12.wipe()
+                }
+            }
+        }
+        updated
     }
 
     private fun writeMeta(meta: IdentityMeta) {
@@ -254,19 +433,27 @@ class Vault(
             .writeBytesAtomically(json.encodeToString(meta).toByteArray(Charsets.UTF_8))
     }
 
-    private suspend fun store(meta: IdentityMeta, password: CharArray, pkcs12: ByteArray) {
+    private suspend fun store(
+        meta: IdentityMeta,
+        password: CharArray,
+        pkcs12: ByteArray,
+        migration: MigrationMaterial? = null,
+    ) {
+        require((meta.migration == null) == (migration == null))
+        val file = keyFile(meta.id)
         val wrapper = requireWrapper()
         val payload = json.encodeToString(
             SealedIdentity(
                 keystorePassword = String(password),
                 pkcs12 = Base64.getEncoder().encodeToString(pkcs12),
+                migration = migration?.encode(),
             )
         ).toByteArray(Charsets.UTF_8)
         try {
             val sealed = Envelope.seal(wrapper, meta.id.toByteArray(Charsets.UTF_8), payload)
             withContext(Dispatchers.IO) {
-                File(root, meta.id + KEY_SUFFIX).writeBytesAtomically(sealed)
-                writeMeta(meta)
+                persistEnvelope(file, meta, sealed)
+                if (meta.migration == null) writeMeta(meta)
             }
         } finally {
             payload.wipe()
@@ -275,30 +462,69 @@ class Vault(
 
     suspend fun unlock(meta: IdentityMeta): UnlockedIdentity {
         val portable = open(meta)
-        return UnlockedIdentity(portable.meta, portable.keystorePassword, portable.pkcs12)
+        return UnlockedIdentity(portable.meta, portable.keystorePassword, portable.pkcs12, portable.migration)
     }
 
-    suspend fun open(meta: IdentityMeta): PortableIdentity {
+    suspend fun open(meta: IdentityMeta): PortableIdentity = mutations.withLock { openLocked(meta) }
+
+    private suspend fun openLocked(meta: IdentityMeta): PortableIdentity {
         val wrapper = requireWrapper()
-        val blob = withContext(Dispatchers.IO) {
-            File(root, meta.id + KEY_SUFFIX).takeIf { it.isFile }?.readBytes()
-        } ?: throw VaultLockedException("Key material for ${meta.label} is missing")
+        val (blob, recordMeta) = withContext(Dispatchers.IO) { decodeKeyFile(keyFile(meta.id), meta.id) }
+        val current = recordMeta ?: withContext(Dispatchers.IO) { readMeta(meta.id) }
+        require(current.fingerprintSha256 == meta.fingerprintSha256 && current.migration == meta.migration) {
+            "Signing identity changed. Select it again."
+        }
         val plaintext = Envelope.open(wrapper, meta.id.toByteArray(Charsets.UTF_8), blob)
         try {
             val sealed = json.decodeFromString<SealedIdentity>(String(plaintext, Charsets.UTF_8))
-            return PortableIdentity(
-                meta = meta,
+            val portable = PortableIdentity(
+                meta = current,
                 keystorePassword = sealed.keystorePassword.toCharArray(),
                 pkcs12 = Base64.getDecoder().decode(sealed.pkcs12),
+                migration = sealed.migration?.decode(),
             )
+            try {
+                withContext(Dispatchers.Default) { validate(portable, checkPossession = false) }
+                return portable
+            } catch (error: Throwable) {
+                portable.close()
+                throw error
+            }
         } finally {
             plaintext.wipe()
         }
     }
 
-    fun delete(id: String) {
-        File(root, id + KEY_SUFFIX).delete()
-        File(root, id + META_SUFFIX).delete()
+    private fun validate(portable: PortableIdentity, checkPossession: Boolean = true) {
+        val meta = portable.meta
+        val key = KeyMaterial.readPkcs12(portable.pkcs12, portable.keystorePassword, meta.alias)
+        SigningMigration.assertCertificate(key.chain.first(), meta.fingerprintSha256)
+        if (checkPossession) KeyMaterial.requireMatchingKey(key.privateKey, key.chain.first())
+        val migration = portable.migration
+        require((migration == null) == (meta.migration == null)) { "Signing history is missing" }
+        if (migration != null) {
+            val lineage = SigningMigration.read(migration.lineage)
+            val pq = migration.pqLineage?.let(SigningMigration::read)
+            require(SigningMigration.describe(lineage, pq) == meta.migration)
+            SigningMigration.assertCertificate(lineage.certificatesInLineage.last(), meta.fingerprintSha256)
+            require((pq == null) == (migration.pqPkcs12 == null)) { "Hybrid signer is missing" }
+            if (pq != null) {
+                val pqKey = KeyMaterial.readPkcs12(requireNotNull(migration.pqPkcs12), portable.keystorePassword, meta.alias)
+                SigningMigration.assertCertificate(
+                    pqKey.chain.first(), KeyMaterial.fingerprintSha256(pq.certificatesInLineage.last()),
+                )
+                if (checkPossession) KeyMaterial.requireMatchingKey(pqKey.privateKey, pqKey.chain.first(), postQuantum = true)
+            }
+        }
+    }
+
+    suspend fun delete(id: String) = mutations.withLock {
+        withContext(Dispatchers.IO) {
+            val key = keyFile(id)
+            if (key.exists() && !key.delete()) throw IOException("Could not delete key")
+            File(root, id + META_SUFFIX).delete()
+            root.syncDirectory()
+        }
     }
 
     /**
@@ -306,27 +532,34 @@ class Vault(
      * it. Re-sealed blobs are staged next to the originals and only swapped in after the new alias
      * is committed, so an interruption at any point leaves a state [repair] can finish.
      */
-    suspend fun rekey(policy: AuthPolicy) {
+    suspend fun rekey(policy: AuthPolicy) = mutations.withLock {
+        repair()
         val previousAlias = settings.masterKeyAlias
         val oldWrapper = previousAlias?.let { masterKey.wrapper(it, masterKey.state(it).policy) }
         val newAlias = masterKey.newAlias()
-        masterKey.create(newAlias, policy)
+        val strongBox = masterKey.create(newAlias, policy)
+        if (previousAlias != null && masterKey.state(previousAlias).strongBoxBacked && !strongBox) {
+            masterKey.delete(newAlias)
+            throw VaultLockedException("StrongBox is required to rekey this vault")
+        }
         val newWrapper = masterKey.wrapper(newAlias, policy)
 
         try {
-            for (meta in list()) {
-                val context = meta.id.toByteArray(Charsets.UTF_8)
-                val keyFile = File(root, meta.id + KEY_SUFFIX)
-                if (!keyFile.isFile) continue
+            val keys = root.listFiles { file -> file.name.endsWith(KEY_SUFFIX) }.orEmpty()
+            for (file in keys) {
+                val id = file.name.removeSuffix(KEY_SUFFIX)
+                keyFile(id)
+                val context = id.toByteArray(Charsets.UTF_8)
+                val (blob, meta) = withContext(Dispatchers.IO) { decodeKeyFile(file, id) }
                 val plaintext = if (oldWrapper == null) {
                     throw VaultLockedException("No master key to read the vault with")
                 } else {
-                    Envelope.open(oldWrapper, context, withContext(Dispatchers.IO) { keyFile.readBytes() })
+                    Envelope.open(oldWrapper, context, blob)
                 }
                 try {
                     val resealed = Envelope.seal(newWrapper, context, plaintext)
                     withContext(Dispatchers.IO) {
-                        File(root, meta.id + KEY_SUFFIX + STAGED_SUFFIX).writeBytesAtomically(resealed)
+                        persistEnvelope(File(root, file.name + STAGED_SUFFIX), meta, resealed)
                     }
                 } finally {
                     plaintext.wipe()
@@ -348,6 +581,7 @@ class Vault(
     }
 
     private fun requireWrapper(): KeyWrapper {
+        if (settings.pendingMasterKeyAlias != null) repair()
         val alias = settings.masterKeyAlias ?: throw VaultLockedException("Vault is not initialised")
         if (!masterKey.exists(alias)) throw VaultLockedException("Master key is missing")
         return masterKey.wrapper(alias, masterKey.state(alias).policy)
@@ -357,5 +591,7 @@ class Vault(
         const val META_SUFFIX = ".meta.json"
         const val KEY_SUFFIX = ".key"
         const val STAGED_SUFFIX = ".staged"
+        const val MAX_KEY_FILE = 2 * 1024 * 1024
+        val RECORD_MAGIC = "AKR1".toByteArray(Charsets.US_ASCII)
     }
 }

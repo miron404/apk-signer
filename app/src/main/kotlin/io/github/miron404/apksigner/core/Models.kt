@@ -53,31 +53,27 @@ data class DistinguishedName(
     }
 }
 
-enum class KeyAlgorithm(val label: String, val jcaName: String, val signatureAlgorithm: String) {
-    RSA_2048("RSA 2048", "RSA", "SHA256withRSA"),
-    RSA_3072("RSA 3072", "RSA", "SHA256withRSA"),
-    RSA_4096("RSA 4096", "RSA", "SHA512withRSA"),
-    EC_P256("ECDSA P-256", "EC", "SHA256withECDSA"),
-    EC_P384("ECDSA P-384", "EC", "SHA384withECDSA");
+enum class KeyAlgorithm(
+    val label: String,
+    val jcaName: String,
+    val signatureAlgorithm: String,
+    val keySize: Int = 0,
+    val curveName: String? = null,
+    val postQuantum: Boolean = false,
+) {
+    RSA_2048("RSA 2048", "RSA", "SHA256withRSA", 2048),
+    RSA_3072("RSA 3072", "RSA", "SHA256withRSA", 3072),
+    RSA_4096("RSA 4096", "RSA", "SHA512withRSA", 4096),
+    EC_P256("ECDSA P-256", "EC", "SHA256withECDSA", 256, "secp256r1"),
+    EC_P384("ECDSA P-384", "EC", "SHA384withECDSA", 384, "secp384r1"),
+    ML_DSA_65("ML-DSA-65", "ML-DSA-65", "ML-DSA-65", postQuantum = true),
+    ML_DSA_87("ML-DSA-87", "ML-DSA-87", "ML-DSA-87", postQuantum = true);
 
-    val keySize: Int
-        get() = when (this) {
-            RSA_2048 -> 2048
-            RSA_3072 -> 3072
-            RSA_4096 -> 4096
-            EC_P256 -> 256
-            EC_P384 -> 384
-        }
-
-    val curveName: String?
-        get() = when (this) {
-            EC_P256 -> "secp256r1"
-            EC_P384 -> "secp384r1"
-            else -> null
-        }
 
     companion object {
-        val DEFAULT = RSA_2048
+        val DEFAULT = RSA_3072
+        val classical = entries.filterNot { it.postQuantum }
+        val hybridParameters = entries.filter { it.postQuantum }
     }
 }
 
@@ -109,6 +105,7 @@ data class IdentityMeta(
     val notAfter: Long,
     val certificatePem: String,
     val fingerprintSha256: String,
+    val migration: MigrationProfile? = null,
 )
 
 /** Secrets for one identity. Only ever exists in memory, and only inside an authenticated scope. */
@@ -116,9 +113,11 @@ class UnlockedIdentity(
     val meta: IdentityMeta,
     val keystorePassword: CharArray,
     val pkcs12: ByteArray,
+    val migration: MigrationMaterial? = null,
 ) : AutoCloseable {
     override fun close() {
         keystorePassword.fill(' ')
         pkcs12.fill(0)
+        migration?.close()
     }
 }

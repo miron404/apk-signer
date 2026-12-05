@@ -7,6 +7,8 @@ import android.hardware.biometrics.BiometricPrompt
 import android.os.CancellationSignal
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.lang.ref.WeakReference
 import java.util.concurrent.Executor
@@ -23,6 +25,7 @@ class AuthCancelledException(message: String) : Exception(message)
 class SystemAuthenticator {
 
     private var host: WeakReference<Activity> = WeakReference(null)
+    private val prompts = Mutex()
 
     /**
      * True while a system prompt is on screen.
@@ -52,13 +55,15 @@ class SystemAuthenticator {
         title: String,
         subtitle: String,
         allowDeviceCredential: Boolean,
-    ) {
-        val activity = host.get() ?: throw AuthCancelledException("App is not in the foreground")
-        isPrompting = true
-        try {
-            showPrompt(activity, crypto, title, subtitle, allowDeviceCredential)
-        } finally {
-            isPrompting = false
+    ) = withContext(Dispatchers.Main) {
+        prompts.withLock {
+            val activity = host.get() ?: throw AuthCancelledException("App is not in the foreground")
+            isPrompting = true
+            try {
+                showPrompt(activity, crypto, title, subtitle, allowDeviceCredential)
+            } finally {
+                isPrompting = false
+            }
         }
     }
 

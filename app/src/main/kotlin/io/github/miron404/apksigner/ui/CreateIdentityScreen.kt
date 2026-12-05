@@ -13,6 +13,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
@@ -59,6 +60,23 @@ fun CreateIdentityScreen(model: VaultViewModel, onDone: () -> Unit) {
     var country by remember { mutableStateOf("") }
     var validity by remember { mutableStateOf("") }
     var algorithm by remember { mutableStateOf(KeyAlgorithm.DEFAULT) }
+    var mode by remember { mutableStateOf(IdentityMode.MODERN) }
+    var pq by remember { mutableStateOf(KeyAlgorithm.ML_DSA_65) }
+    var confirmHybrid by remember { mutableStateOf<NewIdentityRequest?>(null) }
+
+    confirmHybrid?.let { request ->
+        ConfirmDialog(
+            title = "Create hybrid signing identity?",
+            body = "Creates a classical fallback key and two new hybrid keys. On Android 16 and earlier, " +
+                "APKs use the classical fallback. Back up both identities before using them for an app.",
+            confirmLabel = "Create hybrid keys",
+            onConfirm = {
+                confirmHybrid = null
+                model.createIdentity(request, pq, onDone)
+            },
+            onDismiss = { confirmHybrid = null },
+        )
+    }
 
     LaunchedEffect(Unit) { model.prepareForKeyGeneration() }
 
@@ -97,7 +115,7 @@ fun CreateIdentityScreen(model: VaultViewModel, onDone: () -> Unit) {
 
             SectionCard("Certificate subject") {
                 Text(
-                    "Every field left blank is certified as \"$UNKNOWN\", the same default keytool uses.",
+                    "Blank name fields use \"$UNKNOWN\". A blank country is omitted.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -115,7 +133,21 @@ fun CreateIdentityScreen(model: VaultViewModel, onDone: () -> Unit) {
             }
 
             SectionCard("Key and validity") {
-                AlgorithmPicker(algorithm) { algorithm = it }
+                IdentityMode.entries.forEach { option ->
+                    FilterChip(
+                        selected = option == mode,
+                        onClick = {
+                            mode = option
+                            algorithm = if (option == IdentityMode.COMPATIBILITY) KeyAlgorithm.RSA_2048 else KeyAlgorithm.DEFAULT
+                        },
+                        label = { Text(option.label) },
+                    )
+                }
+                AlgorithmPicker(algorithm, KeyAlgorithm.classical) { algorithm = it }
+                if (mode == IdentityMode.HYBRID) {
+                    AlgorithmPicker(pq, KeyAlgorithm.hybridParameters, "Post-quantum parameter set") { pq = it }
+                    Text("Hybrid APK signatures apply on Android 17 and later.")
+                }
                 OutlinedTextField(
                     value = validity,
                     onValueChange = { input -> validity = input.filter { it.isDigit() }.take(3) },
@@ -150,7 +182,8 @@ fun CreateIdentityScreen(model: VaultViewModel, onDone: () -> Unit) {
                             ?: DEFAULT_VALIDITY_YEARS,
                         algorithm = algorithm,
                     )
-                    model.createIdentity(request, onDone)
+                    if (mode == IdentityMode.HYBRID) confirmHybrid = request
+                    else model.createIdentity(request, null, onDone)
                 },
             ) { Text("Generate key pair") }
 
@@ -178,21 +211,26 @@ private fun Field(label: String, value: String, onChange: (String) -> Unit, hint
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun AlgorithmPicker(selected: KeyAlgorithm, onSelect: (KeyAlgorithm) -> Unit) {
+internal fun AlgorithmPicker(
+    selected: KeyAlgorithm,
+    options: List<KeyAlgorithm>,
+    label: String = "Key algorithm",
+    onSelect: (KeyAlgorithm) -> Unit,
+) {
     var expanded by remember { mutableStateOf(false) }
     ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
         OutlinedTextField(
             value = selected.label,
             onValueChange = {},
             readOnly = true,
-            label = { Text("Key algorithm") },
+            label = { Text(label) },
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
             modifier = Modifier
                 .fillMaxWidth()
                 .menuAnchor(androidx.compose.material3.MenuAnchorType.PrimaryNotEditable),
         )
         ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            KeyAlgorithm.entries.forEach { option ->
+            options.forEach { option ->
                 DropdownMenuItem(
                     text = { Text(option.label) },
                     onClick = {
@@ -203,4 +241,11 @@ private fun AlgorithmPicker(selected: KeyAlgorithm, onSelect: (KeyAlgorithm) -> 
             }
         }
     }
+}
+
+
+private enum class IdentityMode(val label: String) {
+    COMPATIBILITY("Legacy / Compatibility"),
+    MODERN("Modern Classical"),
+    HYBRID("Hybrid Post-Quantum"),
 }

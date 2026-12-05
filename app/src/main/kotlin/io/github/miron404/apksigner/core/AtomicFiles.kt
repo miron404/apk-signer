@@ -21,27 +21,21 @@ import java.nio.file.StandardOpenOption
  * reported instead.
  */
 fun File.writeBytesAtomically(bytes: ByteArray) {
-    val directory = absoluteFile.parentFile
-    val temporary = File(directory, "$name.tmp")
-    FileOutputStream(temporary).use { out ->
-        out.write(bytes)
-        out.fd.sync()
-    }
-    if (!temporary.renameTo(this)) {
+    val directory = requireNotNull(absoluteFile.parentFile)
+    val temporary = File.createTempFile("vault-", ".tmp", directory)
+    try {
+        FileOutputStream(temporary).use { out ->
+            out.write(bytes)
+            out.fd.sync()
+        }
+        if (!temporary.renameTo(this)) throw IOException("Could not replace $name")
+        directory.syncDirectory()
+    } finally {
         temporary.delete()
-        throw IOException("Could not replace $name")
     }
-    directory.syncDirectory()
 }
 
-/**
- * Makes the renames and deletions already done in this directory durable.
- *
- * Best effort: not every file system lets a directory be opened for this, and where it cannot be
- * done there is nothing better on offer — the data inside each file has already been synced.
- */
+/** Makes renames durable before a caller proceeds to a dependent write or key deletion. */
 fun File.syncDirectory() {
-    runCatching {
-        FileChannel.open(toPath(), StandardOpenOption.READ).use { it.force(true) }
-    }
+    FileChannel.open(toPath(), StandardOpenOption.READ).use { it.force(true) }
 }

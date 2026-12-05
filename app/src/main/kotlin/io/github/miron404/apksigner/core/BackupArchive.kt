@@ -7,7 +7,6 @@ import org.bouncycastle.crypto.generators.Argon2BytesGenerator
 import org.bouncycastle.crypto.params.Argon2Parameters
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
-import java.io.EOFException
 import java.nio.ByteBuffer
 import java.util.Base64
 
@@ -16,6 +15,7 @@ private data class BackupEntry(
     val meta: IdentityMeta,
     val keystorePassword: String,
     val pkcs12: String,
+    val migration: StoredMigration? = null,
 )
 
 @Serializable
@@ -39,7 +39,8 @@ object BackupArchive {
 
     private val MAGIC = "AKSGBKP1".toByteArray(Charsets.US_ASCII)
     private const val KDF_ARGON2ID = 1
-    private const val FORMAT_VERSION = 1
+    private const val LEGACY_VERSION = 1
+    private const val MIGRATION_VERSION = 2
 
     private const val MEMORY_KIB = 64 * 1024
     private const val ITERATIONS = 4
@@ -53,13 +54,14 @@ object BackupArchive {
 
     fun create(identities: List<PortableIdentity>, passphrase: CharArray): ByteArray {
         val payload = BackupPayload(
-            version = FORMAT_VERSION,
+            version = if (identities.any { it.migration != null }) MIGRATION_VERSION else LEGACY_VERSION,
             createdAt = System.currentTimeMillis(),
             identities = identities.map { identity ->
                 BackupEntry(
                     meta = identity.meta,
                     keystorePassword = String(identity.keystorePassword),
                     pkcs12 = Base64.getEncoder().encodeToString(identity.pkcs12),
+                    migration = identity.migration?.encode(),
                 )
             },
         )
@@ -78,8 +80,10 @@ object BackupArchive {
             }
         }.toByteArray()
 
-        val key = deriveKey(passphrase, salt, MEMORY_KIB, ITERATIONS, PARALLELISM)
+        var key: ByteArray? = null
         try {
+            require(plaintext.size <= MAX_ARCHIVE_BYTES - 128) { "Vault exceeds the supported backup size" }
+            key = deriveKey(passphrase, salt, MEMORY_KIB, ITERATIONS, PARALLELISM)
             val (iv, ciphertext) = Aead.encrypt(key, header, plaintext)
             val out = ByteArrayOutputStream(ciphertext.size + header.size + 32)
             DataOutputStream(out).use { sink ->
@@ -91,7 +95,7 @@ object BackupArchive {
             }
             return out.toByteArray()
         } finally {
-            key.wipe()
+            key?.wipe()
             plaintext.wipe()
         }
     }
@@ -104,19 +108,25 @@ object BackupArchive {
 
         val kdf = buffer.byteValue().toInt()
         if (kdf != KDF_ARGON2ID) throw BackupDecryptionException("Unsupported key derivation")
-        val memoryKib = buffer.int
-        val iterations = buffer.int
-        val parallelism = buffer.int
-        require(memoryKib in 8..(1024 * 1024) && iterations in 1..64 && parallelism in 1..16) {
-            "Unreasonable Argon2 parameters"
+        val memoryKib = buffer.intValue()
+        val iterations = buffer.intValue()
+        val parallelism = buffer.intValue()
+        if (memoryKib != MEMORY_KIB || iterations != ITERATIONS || parallelism != PARALLELISM) {
+            throw BackupDecryptionException("Unsupported Argon2id parameters")
         }
-        val salt = buffer.take(buffer.byteValue().toInt() and 0xFF)
+        if (buffer.byteValue().toInt() != SALT_SIZE) throw BackupDecryptionException("Invalid backup salt")
+        val salt = buffer.take(SALT_SIZE)
 
         val headerLength = buffer.position()
         val header = archive.copyOfRange(0, headerLength)
 
-        val iv = buffer.take(buffer.byteValue().toInt() and 0xFF)
-        val ciphertext = buffer.take(buffer.int)
+        if (buffer.byteValue().toInt() != Aead.IV_SIZE_BYTES) throw BackupDecryptionException("Invalid backup nonce")
+        val iv = buffer.take(Aead.IV_SIZE_BYTES)
+        val length = buffer.intValue()
+        if (length < Aead.TAG_SIZE_BITS / 8 || length != buffer.remaining()) {
+            throw BackupDecryptionException("Invalid backup length")
+        }
+        val ciphertext = buffer.take(length)
 
         val key = deriveKey(passphrase, salt, memoryKib, iterations, parallelism)
         val plaintext = try {
@@ -129,15 +139,31 @@ object BackupArchive {
 
         try {
             val payload = json.decodeFromString<BackupPayload>(String(plaintext, Charsets.UTF_8))
-            if (payload.version != FORMAT_VERSION) {
+            if (payload.version != LEGACY_VERSION && payload.version != MIGRATION_VERSION) {
                 throw BackupDecryptionException("Unsupported backup version ${payload.version}")
             }
-            return payload.identities.map { entry ->
-                PortableIdentity(
-                    meta = entry.meta,
-                    keystorePassword = entry.keystorePassword.toCharArray(),
-                    pkcs12 = Base64.getDecoder().decode(entry.pkcs12),
-                )
+            val restored = mutableListOf<PortableIdentity>()
+            try {
+                require(payload.identities.map { it.meta.id }.distinct().size == payload.identities.size) {
+                    "Duplicate identity IDs in backup"
+                }
+                for (entry in payload.identities) {
+                    require((entry.meta.migration == null) == (entry.migration == null))
+                    require(payload.version == MIGRATION_VERSION || entry.migration == null)
+                    val pkcs12 = Base64.getDecoder().decode(entry.pkcs12)
+                    try {
+                        restored += PortableIdentity(
+                            entry.meta, entry.keystorePassword.toCharArray(), pkcs12, entry.migration?.decode(),
+                        )
+                    } catch (error: Throwable) {
+                        pkcs12.wipe()
+                        throw error
+                    }
+                }
+                return restored
+            } catch (error: Throwable) {
+                restored.forEach(PortableIdentity::close)
+                throw error
             }
         } finally {
             plaintext.wipe()
@@ -164,6 +190,9 @@ object BackupArchive {
 
     private fun ByteBuffer.byteValue(): Byte =
         if (hasRemaining()) get() else throw BackupDecryptionException("Truncated archive")
+
+    private fun ByteBuffer.intValue(): Int =
+        if (remaining() >= Int.SIZE_BYTES) int else throw BackupDecryptionException("Truncated archive")
 
     private fun ByteBuffer.take(length: Int): ByteArray {
         if (length < 0 || length > remaining()) throw BackupDecryptionException("Truncated archive")

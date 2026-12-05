@@ -15,10 +15,12 @@ import org.bouncycastle.asn1.x500.style.BCStyle
 import org.bouncycastle.asn1.x509.AlgorithmIdentifier
 import org.bouncycastle.asn1.x509.BasicConstraints
 import org.bouncycastle.asn1.x509.Extension
+import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
 import org.bouncycastle.cert.jcajce.JcaX509CertificateHolder
 import org.bouncycastle.cert.jcajce.JcaX509ExtensionUtils
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
+import org.bouncycastle.jcajce.interfaces.MLDSAKey
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 import org.bouncycastle.pkcs.PKCS12PfxPdu
 import org.bouncycastle.pkcs.PKCS12PfxPduBuilder
@@ -33,7 +35,9 @@ import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.PublicKey
+import java.security.Signature
 import java.security.cert.X509Certificate
+import java.security.interfaces.DSAPublicKey
 import java.security.interfaces.ECPublicKey
 import java.security.interfaces.RSAPublicKey
 import java.security.spec.ECGenParameterSpec
@@ -71,6 +75,8 @@ object KeyMaterial {
      * Sized against offline guessing of a human-chosen passphrase, which is the only thing standing
      * between an exported file and its private key.
      */
+    const val MAX_IMPORT_BYTES = 1024 * 1024
+
     const val EXPORT_KDF_ITERATIONS = 600_000
 
     /**
@@ -93,11 +99,18 @@ object KeyMaterial {
      */
     fun generate(request: NewIdentityRequest): GeneratedKeyMaterial {
         val algorithm = request.algorithm
-        val generator = KeyPairGenerator.getInstance(algorithm.jcaName)
+        val generator = if (algorithm.postQuantum) {
+            val parameters = org.bouncycastle.jcajce.spec.MLDSAParameterSpec.fromName(algorithm.jcaName)
+            KeyPairGenerator.getInstance(algorithm.jcaName, Bc.provider).apply {
+                initialize(parameters, secureRandom)
+            }
+        } else {
+            KeyPairGenerator.getInstance(algorithm.jcaName)
+        }
         val curve = algorithm.curveName
         if (curve != null) {
             generator.initialize(ECGenParameterSpec(curve), secureRandom)
-        } else {
+        } else if (!algorithm.postQuantum) {
             generator.initialize(algorithm.keySize, secureRandom)
         }
         val keyPair = generator.generateKeyPair()
@@ -106,7 +119,7 @@ object KeyMaterial {
         // Backdate slightly so a signed APK verifies on devices whose clock lags behind.
         val notBefore = Instant.now().minus(1, ChronoUnit.HOURS)
         val notAfter = notBefore.plus(365L * request.validityYears, ChronoUnit.DAYS)
-        val serial = BigInteger(1, randomBytes(16))
+        val serial = BigInteger(1, randomBytes(16)).setBit(127)
 
         val extensionUtils = JcaX509ExtensionUtils()
         val builder = JcaX509v3CertificateBuilder(
@@ -124,8 +137,13 @@ object KeyMaterial {
                 extensionUtils.createSubjectKeyIdentifier(keyPair.public),
             )
 
-        val signer = JcaContentSignerBuilder(algorithm.signatureAlgorithm).build(keyPair.private)
-        val certificate = JcaX509CertificateConverter().getCertificate(builder.build(signer))
+        val signer = JcaContentSignerBuilder(algorithm.signatureAlgorithm)
+            .apply { if (algorithm.postQuantum) setProvider(Bc.provider) }
+            .setSecureRandom(secureRandom)
+            .build(keyPair.private)
+        val certificate = JcaX509CertificateConverter()
+            .apply { if (algorithm.postQuantum) setProvider(Bc.provider) }
+            .getCertificate(builder.build(signer))
 
         return GeneratedKeyMaterial(keyPair, certificate)
     }
@@ -203,6 +221,7 @@ object KeyMaterial {
         storePassword: CharArray,
         keyPassword: CharArray = storePassword,
     ): List<KeystoreEntry> {
+        require(bytes.size <= MAX_IMPORT_BYTES) { "Keystore exceeds the supported size" }
         val format = detectKeystoreFormat(bytes)
             ?: throw KeystoreReadException("Unrecognised keystore format; only PKCS#12, JKS and BKS are supported")
         if (format == KeystoreFormat.JKS) return JksKeystore.read(bytes, storePassword, keyPassword)
@@ -213,7 +232,9 @@ object KeyMaterial {
         } catch (e: Exception) {
             throw KeystoreReadException("Wrong keystore password, or the file is not a ${format.label} keystore", e)
         }
-        return store.aliases().toList().filter { store.isKeyEntry(it) }.map { alias ->
+        val aliases = store.aliases().toList().filter { store.isKeyEntry(it) }
+        require(aliases.size <= 64) { "Keystore contains too many private keys" }
+        return aliases.map { alias ->
             val key = try {
                 store.getKey(alias, keyPassword)
             } catch (e: Exception) {
@@ -248,11 +269,41 @@ object KeyMaterial {
         )
     }
 
+    /** Checks possession of the private key corresponding to the exact certificate public key. */
+    fun requireMatchingKey(privateKey: PrivateKey, certificate: X509Certificate, postQuantum: Boolean = false) {
+        val publicKey = certificate.publicKey
+        val algorithm = when {
+            !postQuantum && publicKey is RSAPublicKey -> "SHA256withRSA"
+            !postQuantum && publicKey is ECPublicKey -> "SHA256withECDSA"
+            !postQuantum && publicKey is DSAPublicKey -> "SHA256withDSA"
+            postQuantum && describeKey(publicKey).first in KeyAlgorithm.hybridParameters.map { it.label } -> "ML-DSA"
+            else -> error("Unsupported APK signing key")
+        }
+        val signature = if (postQuantum) Signature.getInstance(algorithm, Bc.provider)
+            else Signature.getInstance(algorithm)
+        val challenge = randomBytes(32)
+        signature.initSign(privateKey, secureRandom)
+        signature.update(challenge)
+        val proof = signature.sign()
+        signature.initVerify(publicKey)
+        signature.update(challenge)
+        require(signature.verify(proof)) { "The private key does not match its certificate" }
+    }
+
     /** Names the key behind a certificate, for display and for the stored metadata. */
     fun describeKey(publicKey: PublicKey): Pair<String, Int> = when (publicKey) {
         is RSAPublicKey -> "RSA" to publicKey.modulus.bitLength()
         is ECPublicKey -> "EC" to publicKey.params.curve.field.fieldSize
-        else -> publicKey.algorithm to 0
+        is DSAPublicKey -> "DSA" to publicKey.params.p.bitLength()
+        is MLDSAKey -> publicKey.parameterSpec.name to 0
+        else -> {
+            val parameterSet = when (SubjectPublicKeyInfo.getInstance(publicKey.encoded).algorithm.algorithm) {
+                NISTObjectIdentifiers.id_ml_dsa_65 -> KeyAlgorithm.ML_DSA_65.label
+                NISTObjectIdentifiers.id_ml_dsa_87 -> KeyAlgorithm.ML_DSA_87.label
+                else -> publicKey.algorithm
+            }
+            parameterSet to 0
+        }
     }
 
     private fun ByteArray.startsWith(vararg prefix: Int): Boolean =
@@ -261,9 +312,12 @@ object KeyMaterial {
     fun readPkcs12(pkcs12: ByteArray, password: CharArray, alias: String): LoadedKeyMaterial {
         val store = KeyStore.getInstance("PKCS12", Bc.provider)
         ByteArrayInputStream(pkcs12).use { store.load(it, password) }
-        val entryAlias = store.aliases().toList().firstOrNull { it.equals(alias, ignoreCase = true) }
-            ?: store.aliases().toList().firstOrNull { store.isKeyEntry(it) }
-            ?: throw IllegalStateException("Keystore contains no key entry")
+        val entries = store.aliases().toList().filter(store::isKeyEntry)
+        // Older vaults wrote the key and alias metadata separately. A single key can be
+        // recovered after an interrupted rename; vault callers check its certificate digest.
+        val entryAlias = entries.firstOrNull { it.equals(alias, ignoreCase = true) }
+            ?: entries.singleOrNull()
+            ?: throw IllegalStateException("Keystore alias does not match the identity")
         val privateKey = store.getKey(entryAlias, password) as? PrivateKey
             ?: throw IllegalStateException("Keystore entry is not a private key")
         val chain = store.getCertificateChain(entryAlias)
@@ -304,8 +358,19 @@ object KeyMaterial {
     }
 
     /** A 256-bit random keystore password, encoded so it survives being handled as text. */
-    fun randomKeystorePassword(): CharArray =
-        Base64.getEncoder().withoutPadding().encodeToString(randomBytes(32)).toCharArray()
+    fun randomKeystorePassword(): CharArray {
+        val random = randomBytes(32)
+        val encoded = try {
+            Base64.getEncoder().withoutPadding().encode(random)
+        } finally {
+            random.wipe()
+        }
+        return try {
+            CharArray(encoded.size) { encoded[it].toInt().toChar() }
+        } finally {
+            encoded.wipe()
+        }
+    }
 
     fun toX500Name(dn: DistinguishedName): X500Name = X500NameBuilder(BCStyle.INSTANCE)
         .addIfPresent(BCStyle.CN, dn.commonName)
@@ -313,7 +378,13 @@ object KeyMaterial {
         .addIfPresent(BCStyle.O, dn.organization)
         .addIfPresent(BCStyle.L, dn.locality)
         .addIfPresent(BCStyle.ST, dn.state)
-        .addIfPresent(BCStyle.C, dn.country)
+        .apply {
+            if (dn.country.isNotBlank() && dn.country != UNKNOWN) {
+                val country = dn.country.uppercase()
+                require(country.matches(Regex("[A-Z]{2}"))) { "Country must be a two-letter code" }
+                addRDN(BCStyle.C, country)
+            }
+        }
         .build()
 
     fun toPem(certificate: X509Certificate): String {

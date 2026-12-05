@@ -1,3 +1,4 @@
+import java.security.MessageDigest
 import java.io.FileInputStream
 import java.util.Properties
 
@@ -17,16 +18,20 @@ val keystoreProperties = Properties().apply {
     if (keystorePropertiesFile.exists()) load(FileInputStream(keystorePropertiesFile))
 }
 val hasReleaseSigning = keystoreProperties.getProperty("storeFile") != null
+val requestedVersionCode = providers.gradleProperty("apkSignerVersionCode").orNull?.let {
+    requireNotNull(it.toIntOrNull()?.takeIf { code -> code > 0 }) { "apkSignerVersionCode must be a positive integer" }
+} ?: 1
 
 android {
     namespace = "io.github.miron404.apksigner"
     compileSdk = 35
+    buildToolsVersion = "35.0.0"
 
     defaultConfig {
         applicationId = "io.github.miron404.apksigner"
         minSdk = 33
         targetSdk = 35
-        versionCode = 1
+        versionCode = requestedVersionCode
         versionName = "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -85,6 +90,7 @@ android {
 
     packaging {
         resources {
+            merges += "/META-INF/LICENSE.md"
             excludes += setOf(
                 "/META-INF/{AL2.0,LGPL2.1}",
                 "/META-INF/versions/**/OSGI-INF/MANIFEST.MF",
@@ -114,6 +120,29 @@ android {
     }
 }
 
+// The v3.2 implementation ships in SDK Build Tools 37.0.0. Use only the
+// official apksig library classes, excluding the CLI and desktop Conscrypt.
+val sdkApkSigner = androidComponents.sdkComponents.sdkDirectory.map {
+    it.file("build-tools/37.0.0/lib/apksigner.jar")
+}
+val extractApksig by tasks.registering(Jar::class) {
+    archiveFileName.set("apksig-build-tools-37.0.0.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("apksig"))
+    from(sdkApkSigner.map { zipTree(it.asFile) }) {
+        include("com/android/apksig/**")
+    }
+    inputs.file(sdkApkSigner)
+    val signerJar = sdkApkSigner.get().asFile
+    val expectedDigest = libs.versions.apksigSha256.get()
+    doFirst {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(signerJar.readBytes()).joinToString("") { "%02x".format(it) }
+        check(digest == expectedDigest) {
+            "Unexpected apksigner.jar for SDK Build Tools 37.0.0"
+        }
+    }
+}
+
 dependencies {
     coreLibraryDesugaring(libs.desugar.jdk.libs)
 
@@ -137,7 +166,7 @@ dependencies {
 
     implementation(libs.bouncycastle.prov)
     implementation(libs.bouncycastle.pkix)
-    implementation(libs.apksig)
+    implementation(files(extractApksig))
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

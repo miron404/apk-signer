@@ -2,10 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!--
-        Deliberately no INTERNET permission. The app cannot exfiltrate key material even if it
-        is compromised, because the sandbox has no network socket capability at all.
-    -->
+    <!-- Signing, verification and vault access work entirely offline. -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
     <uses-feature

@@ -66,6 +66,7 @@ fun AppNavHost(vaultModel: VaultViewModel) {
                 model = vaultModel,
                 identityId = entry.arguments?.getString("id").orEmpty(),
                 onBack = { navController.popBackStack() },
+                onRotated = { id -> navController.navigate("${Routes.DETAIL}/$id") },
             )
         }
         composable(Routes.SIGN) {
@@ -103,7 +104,7 @@ fun LockScreen(state: VaultUiState, onUnlock: () -> Unit) {
             )
             Text("APK Signer", style = MaterialTheme.typography.headlineSmall)
             Text(
-                "Signing keys are held in the secure element and stay locked until you authenticate.",
+                "Signing keys are encrypted with an Android Keystore master key and stay locked until you authenticate.",
                 style = MaterialTheme.typography.bodyMedium,
                 textAlign = TextAlign.Center,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

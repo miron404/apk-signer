@@ -3,12 +3,15 @@ package io.github.miron404.apksigner.core
 import com.android.apksig.ApkSigner
 import com.android.apksig.ApkVerifier
 import com.android.apksig.KeyConfig
+import com.android.apksig.SigningCertificateLineage
 import com.android.apksig.apk.ApkUtils
+import com.android.apksig.internal.util.DelegatingX509Certificate
 import com.android.apksig.util.DataSources
 import java.io.File
 import java.io.RandomAccessFile
-import java.nio.ByteBuffer
+import java.security.PublicKey
 import java.security.cert.X509Certificate
+import java.util.zip.ZipFile
 
 /** What the APK says about itself, read straight from its binary manifest. */
 data class ApkInfo(
@@ -30,6 +33,16 @@ data class SignerSummary(
     val fingerprintSha256: String,
 )
 
+data class SchemeSignerReport(
+    val scheme: String,
+    val signer: SignerSummary?,
+    val minSdk: Int? = null,
+    val maxSdk: Int? = null,
+    val targetsDevelopmentRelease: Boolean = false,
+    val errors: List<String>,
+    val warnings: List<String>,
+)
+
 data class VerificationReport(
     val verified: Boolean,
     val v1: Boolean,
@@ -39,32 +52,54 @@ data class VerificationReport(
     val signers: List<SignerSummary>,
     val errors: List<String>,
     val warnings: List<String>,
+    val v31: Boolean = false,
+    val v32: Boolean = false,
+    val schemeSigners: List<SchemeSignerReport> = emptyList(),
+    val lineage: SigningCertificateLineage? = null,
 )
 
 object ApkSigningService {
 
-    private const val DEFAULT_MIN_SDK = 24
+    const val MAX_APK_BYTES = 1024L * 1024 * 1024
+    private const val MAX_CENTRAL_DIRECTORY_BYTES = 16L * 1024 * 1024
+    private const val MAX_MANIFEST_BYTES = 8L * 1024 * 1024
+    private const val MAX_EXPANDED_BYTES = 4L * MAX_APK_BYTES
 
     /** Alignment for uncompressed native libraries; 16 KB is required by recent Android releases. */
     private const val LIBRARY_PAGE_ALIGNMENT = 16384
 
     fun inspect(apk: File): ApkInfo = RandomAccessFile(apk, "r").use { file ->
-        val manifest = ApkUtils.getAndroidManifest(DataSources.asDataSource(file))
-        val bytes = ByteArray(manifest.remaining()).also { manifest.get(it) }
-        fun buffer() = ByteBuffer.wrap(bytes)
+        require(file.length() in 1..MAX_APK_BYTES) { "APK exceeds the supported file size" }
+        val source = DataSources.asDataSource(file)
+        val sections = ApkUtils.findZipSections(source)
+        require(sections.zipCentralDirectorySizeBytes <= MAX_CENTRAL_DIRECTORY_BYTES) {
+            "APK central directory is too large"
+        }
+        ZipFile(apk).use { zip ->
+            val entries = zip.entries()
+            val names = HashSet<String>()
+            var expanded = 0L
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                require(names.add(entry.name)) { "APK contains a duplicate ZIP entry" }
+                require(entry.size in 0..MAX_APK_BYTES && entry.size <= MAX_EXPANDED_BYTES - expanded) {
+                    "APK expanded content exceeds the size limit"
+                }
+                expanded += entry.size
+                if (entry.name == "AndroidManifest.xml") {
+                    require(entry.size in 1..MAX_MANIFEST_BYTES) { "Manifest exceeds the size limit" }
+                }
+            }
+        }
+        val manifest = ApkUtils.getAndroidManifest(source)
+        fun buffer() = manifest.duplicate()
         ApkInfo(
-            packageName = runCatching {
-                ApkUtils.getPackageNameFromBinaryAndroidManifest(buffer())
-            }.getOrNull(),
-            minSdkVersion = runCatching {
-                ApkUtils.getMinSdkVersionFromBinaryAndroidManifest(buffer())
-            }.getOrDefault(DEFAULT_MIN_SDK),
-            versionCode = runCatching {
-                ApkUtils.getLongVersionCodeFromBinaryAndroidManifest(buffer())
-            }.getOrDefault(0L),
-            debuggable = runCatching {
-                ApkUtils.getDebuggableFromBinaryAndroidManifest(buffer())
-            }.getOrDefault(false),
+            packageName = requireNotNull(ApkUtils.getPackageNameFromBinaryAndroidManifest(buffer())) {
+                "APK manifest has no package name"
+            },
+            minSdkVersion = ApkUtils.getMinSdkVersionFromBinaryAndroidManifest(buffer()).coerceAtLeast(1),
+            versionCode = ApkUtils.getLongVersionCodeFromBinaryAndroidManifest(buffer()),
+            debuggable = ApkUtils.getDebuggableFromBinaryAndroidManifest(buffer()),
         )
     }
 
@@ -78,24 +113,40 @@ object ApkSigningService {
         output: File,
         v4Output: File?,
         options: SignOptions,
+        root: UnlockedIdentity? = null,
+        fallback: UnlockedIdentity? = null,
     ) {
-        require(options.schemes.any) { "Select at least one signature scheme" }
+        require(options.schemes.v1 || options.schemes.v2 || options.schemes.v3) {
+            "Select at least one APK signature scheme"
+        }
 
-        val material = KeyMaterial.readPkcs12(
-            identity.pkcs12,
-            identity.keystorePassword,
-            identity.meta.alias,
-        )
-        val minSdk = options.minSdkOverride
-            ?: runCatching { inspect(input).minSdkVersion }.getOrDefault(DEFAULT_MIN_SDK)
+        val minSdk = options.minSdkOverride ?: inspect(input).minSdkVersion
+        require(minSdk > 0)
+        require(!options.schemes.v4 || v4Output != null) { "Select a destination for the v4 signature" }
+        val profile = identity.meta.migration
+        val migration = identity.migration
+        require((profile == null) == (migration == null)) { "Missing signing migration data" }
+        require(profile?.postQuantum == null || !options.schemes.v4) {
+            "v4 incremental signing is disabled for hybrid APKs"
+        }
+        val active = identity.signer()
+        val signerConfigs = if (profile == null) {
+            listOf(active.build())
+        } else {
+            require(options.schemes.v3) { "Signing migration requires v3 and v3.1" }
+            requireNotNull(root) { "The original signing identity is needed for compatibility" }
+            require(root.meta.migration == null) { "The original signing key must be a classical baseline" }
+            val rootConfig = root.signer(profile.rootFingerprint).build()
+            when {
+                profile.postQuantum == null -> listOf(rootConfig, active.build())
+                profile.rootFingerprint == profile.fallbackFingerprint -> listOf(rootConfig)
+                else -> listOf(rootConfig, requireNotNull(fallback) {
+                    "The latest classical signing identity is missing"
+                }.signer(profile.fallbackFingerprint).build())
+            }
+        }
 
-        val signerConfig = ApkSigner.SignerConfig.Builder(
-            identity.meta.alias,
-            KeyConfig.Jca(material.privateKey),
-            material.chain,
-        ).build()
-
-        val builder = ApkSigner.Builder(listOf(signerConfig))
+        val builder = ApkSigner.Builder(signerConfigs)
             .setInputApk(input)
             .setOutputApk(output)
             .setMinSdkVersion(minSdk)
@@ -108,37 +159,140 @@ object ApkSigningService {
             .setCreatedBy("APK Signer")
 
         if (options.schemes.v4 && v4Output != null) builder.setV4SignatureOutputFile(v4Output)
+        if (profile != null && migration != null) {
+            val classical = SigningMigration.read(migration.lineage)
+            val pq = migration.pqLineage?.let(SigningMigration::read)
+            require(SigningMigration.describe(classical, pq) == profile)
+            SigningMigration.assertCertificate(classical.certificatesInLineage.last(), identity.meta.fingerprintSha256)
+            builder.setMinSdkVersionForRotation(SigningMigration.CLASSICAL_SDK)
+            if (pq == null) {
+                builder.setSigningCertificateLineage(classical)
+            } else {
+                if (profile.rootFingerprint != profile.fallbackFingerprint) {
+                    val fallbackLineage = classical.getSubLineage(classical.certificatesInLineage[classical.size() - 2])
+                    requireNotNull(fallback?.migration)
+                    require(SigningMigration.describe(fallbackLineage) == fallback.meta.migration) {
+                        "Classical fallback does not match the hybrid ancestry"
+                    }
+                    builder.setSigningCertificateLineage(fallbackLineage)
+                }
+                val pqConfig = identity.signer(
+                    fingerprint = requireNotNull(profile.postQuantum).fingerprint,
+                    encoded = requireNotNull(migration.pqPkcs12),
+                    postQuantum = true,
+                )
+                val hybrid = ApkSigner.HybridSignerConfig.Builder()
+                    .setClassicalSignerConfig(active.setLineageForMinSdkVersion(classical, SigningMigration.HYBRID_SDK).build())
+                    .setPqcSignerConfig(pqConfig.setLineageForMinSdkVersion(pq, SigningMigration.HYBRID_SDK).build())
+                    .setMinSdkVersion(SigningMigration.HYBRID_SDK)
+                    .build()
+                builder.setHybridSignerConfig(hybrid)
+            }
+        }
 
         builder.build().sign()
     }
 
-    fun verify(apk: File, v4Signature: File?, minSdkOverride: Int? = null): VerificationReport {
+    fun verify(
+        apk: File,
+        v4Signature: File?,
+        minSdkOverride: Int? = null,
+        maxSdk: Int? = null,
+    ): VerificationReport {
+        val info = inspect(apk)
         val builder = ApkVerifier.Builder(apk)
-        val minSdk = minSdkOverride
-            ?: runCatching { inspect(apk).minSdkVersion }.getOrDefault(DEFAULT_MIN_SDK)
-        builder.setMinCheckedPlatformVersion(minSdk)
-        if (v4Signature != null && v4Signature.isFile) builder.setV4SignatureFile(v4Signature)
+            .setMinCheckedPlatformVersion(minSdkOverride ?: info.minSdkVersion)
+        maxSdk?.let(builder::setMaxCheckedPlatformVersion)
+        if (v4Signature != null) {
+            require(v4Signature.isFile) { "The v4 signature file is missing" }
+            builder.setV4SignatureFile(v4Signature)
+        }
 
         val result = builder.build().verify()
-        // getAllErrors folds in per-signer failures; result.errors alone would report a rejected
-        // APK with an empty explanation.
+        val hybridSigner = result.v32SchemeSigner?.pqcSignerInfo?.takeIf {
+            result.isVerified && result.isVerifiedUsingV32Scheme
+        }
+        // The SDK's aggregate signers list still describes the classical fallback.
+        val effectiveSigners = if (hybridSigner != null) listOf(hybridSigner.certificate) else result.signerCertificates
+        val signerReports = buildList {
+            result.v1SchemeSigners.forEach {
+                add(signerReport("v1", it.certificate, it.errors, it.warnings))
+            }
+            result.v2SchemeSigners.forEach {
+                add(signerReport("v2", it.certificate, it.errors, it.warnings))
+            }
+            result.v3SchemeSigners.forEach { add(it.report("v3.0")) }
+            result.v31SchemeSigners.forEach { add(it.report("v3.1")) }
+            result.v32SchemeSigner?.let { hybrid ->
+                hybrid.classicalSignerInfo?.let { add(it.report("v3.2 classical")) }
+                hybrid.pqcSignerInfo?.let { add(it.report("v3.2 ML-DSA")) }
+            }
+            result.v4SchemeSigners.forEach {
+                add(signerReport("v4", it.certificate, it.errors, it.warnings))
+            }
+        }
         return VerificationReport(
             verified = result.isVerified,
             v1 = result.isVerifiedUsingV1Scheme,
             v2 = result.isVerifiedUsingV2Scheme,
             v3 = result.isVerifiedUsingV3Scheme,
             v4 = result.isVerifiedUsingV4Scheme,
-            signers = result.signerCertificates.map { it.summarise() },
+            signers = effectiveSigners.map { it.summarise() },
             errors = result.allErrors.map { it.toString() },
-            warnings = buildList {
-                addAll(result.warnings)
-                result.v1SchemeSigners.forEach { addAll(it.warnings) }
-                result.v2SchemeSigners.forEach { addAll(it.warnings) }
-                result.v3SchemeSigners.forEach { addAll(it.warnings) }
-                result.v4SchemeSigners.forEach { addAll(it.warnings) }
-            }.map { it.toString() },
+            warnings = result.warnings.map { it.toString() },
+            v31 = result.isVerifiedUsingV31Scheme,
+            v32 = result.isVerifiedUsingV32Scheme,
+            schemeSigners = signerReports,
+            lineage = hybridSigner?.signingCertificateLineage ?: result.signingCertificateLineage,
         )
     }
+
+    private fun UnlockedIdentity.signer(
+        fingerprint: String = meta.fingerprintSha256,
+        encoded: ByteArray = pkcs12,
+        postQuantum: Boolean = false,
+    ): ApkSigner.SignerConfig.Builder {
+        val material = KeyMaterial.readPkcs12(encoded, keystorePassword, meta.alias)
+        SigningMigration.assertCertificate(material.chain.first(), fingerprint)
+        KeyMaterial.requireMatchingKey(material.privateKey, material.chain.first(), postQuantum)
+        val chain = if (postQuantum) listOf(ApksigMlDsaCertificate(material.chain.first())) else material.chain
+        return ApkSigner.SignerConfig.Builder(meta.alias, KeyConfig.Jca(material.privateKey), chain)
+    }
+
+    /**
+     * The SDK chooses v3.2 algorithms by the JCA name "ML-DSA". BouncyCastle reports the parameter
+     * set as the key name. Preserve the original SPKI and certificate bytes for the SDK.
+     */
+    private class ApksigMlDsaCertificate(certificate: X509Certificate) : DelegatingX509Certificate(certificate) {
+        private val key = object : PublicKey {
+            private val delegate = certificate.publicKey
+            override fun getAlgorithm() = "ML-DSA"
+            override fun getFormat() = delegate.format
+            override fun getEncoded() = delegate.encoded
+        }
+        override fun getPublicKey(): PublicKey = key
+    }
+
+    private fun ApkVerifier.Result.V3SchemeSignerInfo.report(scheme: String) =
+        signerReport(scheme, certificate, errors, warnings, minSdkVersion, maxSdkVersion, signerTargetsDevRelease)
+
+    private fun signerReport(
+        scheme: String,
+        certificate: X509Certificate?,
+        errors: List<ApkVerifier.IssueWithParams>,
+        warnings: List<ApkVerifier.IssueWithParams>,
+        minSdk: Int? = null,
+        maxSdk: Int? = null,
+        targetsDevelopmentRelease: Boolean = false,
+    ) = SchemeSignerReport(
+        scheme = scheme,
+        signer = certificate?.summarise(),
+        minSdk = minSdk,
+        maxSdk = maxSdk,
+        targetsDevelopmentRelease = targetsDevelopmentRelease,
+        errors = errors.map { it.toString() },
+        warnings = warnings.map { it.toString() },
+    )
 
     private fun X509Certificate.summarise() = SignerSummary(
         subject = subjectX500Principal.name,

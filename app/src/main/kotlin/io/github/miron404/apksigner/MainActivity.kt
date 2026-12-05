@@ -88,6 +88,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun incomingApkUri(intent: Intent?): Uri? {
+        val type = intent?.type
+        if (type != null && type != "application/vnd.android.package-archive") return null
         val uri = when (intent?.action) {
             Intent.ACTION_VIEW -> intent.data
             Intent.ACTION_SEND -> intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)

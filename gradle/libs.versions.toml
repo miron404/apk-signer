@@ -8,8 +8,8 @@ activityCompose = "1.9.3"
 composeBom = "2024.12.01"
 navigation = "2.8.5"
 documentfile = "1.0.1"
-bouncycastle = "1.79"
-apksig = "8.7.3"
+bouncycastle = "1.87"
+apksigSha256 = "2defad215d7ff52968a409cde528cdaef7918b115e276b8e3378ca7a178e4180"
 desugar = "2.1.3"
 serialization = "1.7.3"
 coroutines = "1.9.0"
@@ -35,7 +35,6 @@ androidx-documentfile = { module = "androidx.documentfile:documentfile", version
 
 bouncycastle-prov = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "bouncycastle" }
 bouncycastle-pkix = { module = "org.bouncycastle:bcpkix-jdk18on", version.ref = "bouncycastle" }
-apksig = { module = "com.android.tools.build:apksig", version.ref = "apksig" }
 desugar-jdk-libs = { module = "com.android.tools:desugar_jdk_libs", version.ref = "desugar" }
 kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serialization" }
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
