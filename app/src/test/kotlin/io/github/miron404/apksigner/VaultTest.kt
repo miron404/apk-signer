@@ -475,6 +475,55 @@ class VaultTest {
     }
 
     @Test
+    fun `compatibility capabilities are opt-in and match in both hybrid lineages`() = runTest {
+        vault.ensureMasterKey()
+        val original = vault.create(request("island").copy(algorithm = KeyAlgorithm.RSA_2048))
+        val strict = vault.rotate(original, KeyAlgorithm.RSA_3072)
+        assertFalse(strict.migration!!.history.first().sharedUid)
+        assertFalse(strict.migration!!.history.first().permission)
+
+        val migrated = vault.rotate(original, KeyAlgorithm.RSA_4096, KeyAlgorithm.ML_DSA_87, compatibility = true)
+        val profile = requireNotNull(migrated.migration)
+        assertEquals(original.fingerprintSha256, profile.rootFingerprint)
+        vault.open(migrated).use { portable ->
+            val material = requireNotNull(portable.migration)
+            for (bytes in listOf(material.lineage, requireNotNull(material.pqLineage))) {
+                val lineage = SigningMigration.read(bytes)
+                assertEquals(2, lineage.size())
+                for (cert in lineage.certificatesInLineage) {
+                    val flags = lineage.getSignerCapabilities(cert)
+                    assertTrue(flags.hasInstalledData())
+                    assertTrue(flags.hasSharedUid())
+                    assertTrue(flags.hasPermission())
+                    assertTrue(flags.hasAuth())
+                    assertFalse(flags.hasRollback())
+                }
+            }
+        }
+        assertTrue(profile.history.first().permission)
+        assertTrue(profile.history.first().sharedUid)
+        assertFalse(profile.history.first().rollback)
+    }
+
+    @Test
+    fun `compatibility hybrid APK verifies with the original fallback and permission capabilities`() = runTest {
+        val source = signingFixture()
+        vault.ensureMasterKey()
+        val original = vault.create(request("island").copy(algorithm = KeyAlgorithm.RSA_2048))
+        val migrated = vault.rotate(original, KeyAlgorithm.RSA_4096, KeyAlgorithm.ML_DSA_87, compatibility = true)
+        val output = signMigration(source, original, migrated)
+        for (sdk in 33..36) checkSigner(output, sdk, original.fingerprintSha256)
+        val report = checkSigner(output, 37, migrated.migration!!.postQuantum!!.fingerprint)
+        assertTrue(report.v32)
+        val lineage = requireNotNull(report.lineage)
+        val flags = lineage.getSignerCapabilities(lineage.certificatesInLineage.first())
+        assertTrue(flags.hasInstalledData())
+        assertTrue(flags.hasSharedUid())
+        assertTrue(flags.hasPermission())
+        assertFalse(flags.hasRollback())
+    }
+
+    @Test
     fun `hybrid backup restores history and keys under a different vault master key`() = runTest {
         vault.ensureMasterKey()
         val original = vault.create(request("new"))
