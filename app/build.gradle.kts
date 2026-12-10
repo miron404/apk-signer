@@ -20,7 +20,7 @@ val keystoreProperties = Properties().apply {
 val hasReleaseSigning = keystoreProperties.getProperty("storeFile") != null
 val requestedVersionCode = providers.gradleProperty("apkSignerVersionCode").orNull?.let {
     requireNotNull(it.toIntOrNull()?.takeIf { code -> code > 0 }) { "apkSignerVersionCode must be a positive integer" }
-} ?: 1
+} ?: 2
 
 android {
     namespace = "io.github.miron404.apksigner"
@@ -32,7 +32,7 @@ android {
         minSdk = 33
         targetSdk = 35
         versionCode = requestedVersionCode
-        versionName = "1.0.0"
+        versionName = "1.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
