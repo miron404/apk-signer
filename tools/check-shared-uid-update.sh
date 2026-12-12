@@ -27,7 +27,8 @@ build_fixtures() {
         zip -qj "$output/payload-$version.apk" "$output/dex/classes.dex"
         "$build_tools/zipalign" -f 4 "$output/payload-$version.apk" "$output/unsigned-$version.apk"
     done
-    "$build_tools/aapt2" link -I "$platform" --manifest "$fixture/PeerManifest.xml" +        --version-code 1 -o "$output/unsigned-peer.apk"
+    "$build_tools/aapt2" link -I "$platform" --manifest "$fixture/PeerManifest.xml" \
+        --version-code 1 -o "$output/unsigned-peer.apk"
 }
 
 probe() {
