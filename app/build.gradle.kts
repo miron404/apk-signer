@@ -20,7 +20,7 @@ val keystoreProperties = Properties().apply {
 val hasReleaseSigning = keystoreProperties.getProperty("storeFile") != null
 val requestedVersionCode = providers.gradleProperty("apkSignerVersionCode").orNull?.let {
     requireNotNull(it.toIntOrNull()?.takeIf { code -> code > 0 }) { "apkSignerVersionCode must be a positive integer" }
-} ?: 1
+} ?: 1009
 
 android {
     namespace = "io.github.miron404.apksigner"

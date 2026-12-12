@@ -101,8 +101,8 @@ shared UID before rollout. See the [migration guide](POST_QUANTUM_MIGRATION.md).
 
 ## Building
 
-The project builds with Gradle and the Android Gradle Plugin; CI runs on GitHub Actions
-(`.github/workflows/build.yml`) and uploads both the debug and release APKs.
+Start from the current GitHub `main` and follow [AGENTS.md](AGENTS.md) for branch, vault compatibility,
+and release checks. GitHub Actions runs the build and uploads the debug and release APKs.
 
 Use JDK 17 or 21 and install these Android SDK packages. The build verifies the SHA-256 of
 the official Build Tools 37 `apksigner.jar` and packages only the `com.android.apksig` classes.
@@ -125,9 +125,10 @@ directory and rerun the unit tests.
 
 Without secrets configured, CI mints a throwaway RSA key per run and signs the release with it, so
 the artifact is a real release build you can install and then re-sign with this app. It is named
-`...-cikey.apk`, and its SHA-256 fingerprint is printed in the build log. Because the key differs
-every run, a new build replaces rather than updates an existing install — export an encrypted
-backup first if the vault has anything in it.
+`...-cikey.apk`, and its SHA-256 fingerprint is printed in the build log. Treat it as a test
+artifact. For an in-place update that preserves an existing vault, use a build with a higher
+`versionCode` and sign it using the installed app's compatible signing profile. The
+`-PapkSignerVersionCode=<integer>` Gradle property overrides the default.
 
 Prefer the release build over the debug one: the debug APK ships an unshrunk BouncyCastle and is
 noticeably slower the first time it touches PKCS#12.
