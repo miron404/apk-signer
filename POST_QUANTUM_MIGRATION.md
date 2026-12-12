@@ -57,6 +57,24 @@ it checks both hybrid signatures and treats the ML-DSA certificate as the curren
    related packages. Keep the original key for older devices. Publish only after
    verifying the update paths you intend to support.
 
+### Existing permission declarations
+
+On Android 17, an otherwise valid v3.2 update can fail with `INSTALL_FAILED_DUPLICATE_PERMISSION`
+or `INSTALL_FAILED_DUPLICATE_PERMISSION_GROUP`. Android checks ownership if a rotation
+redeclares a permission or a permission group that the installed app already defines.
+The standard migration profile does not grant the predecessor `PERMISSION`.
+**Sign an APK** and **Bulk signing migration** report known conflicts for a visible
+installed package before signing. An APK signature check alone cannot establish
+permission ownership or predict every PackageManager decision.
+
+Keep the current installation. For an app you maintain, build a newer standalone update
+that uses newly named signature permissions or stops declaring permissions it no longer
+uses. Update the corresponding manifests, runtime references and any companion apps.
+Keep the same package name and protection levels, and test the transition and existing
+integrations before installing it with the original hybrid profile. Simply increasing
+the version code leaves the permission conflict in place.
+[Android 17 package installer](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-security-17.0.0_r4/services/core/java/com/android/server/pm/InstallPackageHelper.java)
+
 ## Updating APK Signer with `selfupdate`
 
 1. First install a build of this migration-capable version **over** the existing application,

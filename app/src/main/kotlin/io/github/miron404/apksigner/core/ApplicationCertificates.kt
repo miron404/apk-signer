@@ -67,6 +67,27 @@ class ApplicationCertificates(private val context: Context) {
         null
     }
 
+    fun checkUpdatePermissions(info: ApkInfo, installed: InstalledApplication, identity: IdentityMeta) {
+        val usesLineageCheck by lazy {
+            // An installed upgrade-key-set can take precedence over lineage capabilities.
+            runCatching {
+                val source = manager.getApplicationInfo(installed.packageName, 0).sourceDir
+                !ApkSigningService.inspect(File(source)).hasUpgradeKeySet
+            }.getOrDefault(false)
+        }
+        SigningProfiles.checkPermissionCompatibility(info, installed, identity, Build.VERSION.SDK_INT) { declaration ->
+            val owner = try {
+                if (declaration.isGroup) manager.getPermissionGroupInfo(declaration.name, 0).packageName
+                else manager.getPermissionInfo(declaration.name, 0).packageName
+            } catch (_: PackageManager.NameNotFoundException) {
+                null
+            } catch (_: SecurityException) {
+                null
+            }
+            owner == installed.packageName && usesLineageCheck
+        }
+    }
+
     suspend fun fromUri(uri: Uri): ApkCertificateEvidence {
         val file = File.createTempFile("certificate-", ".apk", context.cacheDir)
         try {

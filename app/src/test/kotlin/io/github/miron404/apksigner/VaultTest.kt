@@ -824,8 +824,45 @@ class VaultTest {
             assertTrue(SigningProfiles.verifyOutput(followUp, null, profile, 37, migratedApp).v32)
             SigningProfiles.sign(reopened, source, File(directory, "unsigned-peer.apk"), File(directory, "old-key-peer.apk"),
                 null, options)
+            preparePermissionFixtures(directory, reopened, source, negative, options)
             File(directory, "source.sha256").writeText(source.fingerprintSha256)
             File(directory, "terminal.sha256").writeText(requireNotNull(migration.postQuantum).fingerprint)
+        }
+    }
+
+    private suspend fun preparePermissionFixtures(
+        directory: File,
+        vault: Vault,
+        source: IdentityMeta,
+        profile: IdentityMeta,
+        options: SignOptions,
+    ) {
+        val baseline = File(directory, "permission-unsigned-1.apk")
+        val renamed = File(directory, "permission-unsigned-2.apk")
+        val oldInfo = ApkSigningService.inspect(baseline)
+        val newInfo = ApkSigningService.inspect(renamed)
+        val packageName = requireNotNull(oldInfo.packageName)
+        val permission = "$packageName.SERVICE"
+        assertNull(oldInfo.sharedUserId)
+        assertEquals(listOf(permission), oldInfo.permissionDeclarations.map { it.name })
+        assertEquals(listOf("$permission.V2"), newInfo.permissionDeclarations.map { it.name })
+        val app = InstalledApplication(packageName, "Permissions test", null, "1", 1,
+            CertificateSnapshot(listOf(source.fingerprintSha256), emptyList()), false, null)
+        val error = assertThrows(IllegalArgumentException::class.java) {
+            SigningProfiles.checkPermissionCompatibility(oldInfo, app, profile, 37) { it.name == permission }
+        }
+        assertTrue(error.message.orEmpty().contains(permission))
+        SigningProfiles.checkPermissionCompatibility(newInfo, app, profile, 37) { it.name == permission }
+        SigningProfiles.checkPermissionCompatibility(oldInfo, app, profile, 36) { it.name == permission }
+        val hybrid = requireNotNull(profile.migration?.postQuantum)
+        val migrated = app.copy(certificates = CertificateSnapshot(listOf(hybrid.fingerprint), emptyList()))
+        SigningProfiles.checkPermissionCompatibility(oldInfo, migrated, profile, 37) { it.name == permission }
+
+        SigningProfiles.sign(vault, source, baseline, File(directory, "permission-baseline.apk"), null, options)
+        for ((input, name) in listOf(baseline to "permission-conflict", renamed to "permission-renamed")) {
+            val output = File(directory, "$name.apk")
+            SigningProfiles.sign(vault, profile, input, output, null, options)
+            assertTrue(SigningProfiles.verifyOutput(output, null, profile, 37, app).v32)
         }
     }
 

@@ -95,6 +95,9 @@ prove origin and an invalid signature gets no automatic profile.
    the package's profile. A created profile or verified APK does not establish
    installation. Older devices retain the applicable classical signer.
 
+If APK preparation reports a permission that the installed app already owns, see
+[Existing permission declarations](POST_QUANTUM_MIGRATION.md#existing-permission-declarations).
+
 ## APK Signer self-update
 
 Use the [self-update procedure](POST_QUANTUM_MIGRATION.md#updating-apk-signer-with-selfupdate).

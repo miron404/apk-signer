@@ -198,6 +198,9 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+        if (profileApp != null) withContext(Dispatchers.IO) {
+            certificates.checkUpdatePermissions(info, profileApp, identity)
+        }
         val options = SignOptions(
             schemes = if (profile == null) current.schemes else current.schemes.copy(
                 v3 = true, v4 = current.schemes.v4 && profile.postQuantum == null,

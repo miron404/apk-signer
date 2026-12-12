@@ -21,7 +21,11 @@ data class ApkInfo(
     val debuggable: Boolean,
     val requiresSplits: Boolean = false,
     val sharedUserId: String? = null,
+    val permissionDeclarations: Set<ApkPermissionDeclaration> = emptySet(),
+    val hasUpgradeKeySet: Boolean = false,
 )
+
+data class ApkPermissionDeclaration(val name: String, val isGroup: Boolean)
 
 data class SignOptions(
     val schemes: SignatureSchemes,
@@ -97,7 +101,11 @@ object ApkSigningService {
         }
         val manifest = ApkUtils.getAndroidManifest(source)
         fun buffer() = manifest.duplicate()
-        val (requiresSplits, sharedUserId) = inspectManifestLayout(buffer())
+        val (requiresSplits, sharedUserId, declarations, hasUpgradeKeySet) = inspectManifest(buffer())
+        val targetSdk by lazy { ApkUtils.getTargetSdkVersionFromBinaryAndroidManifest(buffer()) }
+        val checkedDeclarations = declarations.filterTo(mutableSetOf()) {
+            !it.isGroup || targetSdk >= 31
+        }
         ApkInfo(
             packageName = requireNotNull(ApkUtils.getPackageNameFromBinaryAndroidManifest(buffer())) {
                 "APK manifest has no package name"
@@ -107,17 +115,29 @@ object ApkSigningService {
             debuggable = ApkUtils.getDebuggableFromBinaryAndroidManifest(buffer()),
             requiresSplits = requiresSplits,
             sharedUserId = sharedUserId,
+            permissionDeclarations = checkedDeclarations,
+            hasUpgradeKeySet = hasUpgradeKeySet,
         )
     }
 
-    private fun inspectManifestLayout(manifest: ByteBuffer): Pair<Boolean, String?> {
+    private data class ManifestDetails(
+        val requiresSplits: Boolean,
+        val sharedUserId: String?,
+        val declarations: Set<ApkPermissionDeclaration>,
+        val hasUpgradeKeySet: Boolean,
+    )
+
+    private fun inspectManifest(manifest: ByteBuffer): ManifestDetails {
         val parser = AndroidBinXmlParser(manifest)
         val android = "http://schemas.android.com/apk/res/android"
         var requiresSplits = false
         var sharedUserId: String? = null
+        var hasUpgradeKeySet = false
+        val declarations = mutableSetOf<ApkPermissionDeclaration>()
         while (parser.next() != AndroidBinXmlParser.EVENT_END_DOCUMENT) {
             if (parser.eventType != AndroidBinXmlParser.EVENT_START_ELEMENT) continue
             if (parser.name == "uses-split" && parser.depth == 2) requiresSplits = true
+            if (parser.name == "upgrade-key-set" && parser.depth == 3) hasUpgradeKeySet = true
             for (index in 0 until parser.attributeCount) {
                 val name = parser.getAttributeName(index)
                 val namespace = parser.getAttributeNamespace(index)
@@ -135,9 +155,12 @@ object ApkSigningService {
                 if (parser.depth == 3 && parser.name == "meta-data" && namespace == android &&
                     name == "name" && value == "com.android.vending.splits.required"
                 ) requiresSplits = true
+                if (parser.depth == 2 && namespace == android && name == "name" && value.isNotBlank() &&
+                    (parser.name == "permission" || parser.name == "permission-group")
+                ) declarations.add(ApkPermissionDeclaration(value, parser.name == "permission-group"))
             }
         }
-        return requiresSplits to sharedUserId
+        return ManifestDetails(requiresSplits, sharedUserId, declarations, hasUpgradeKeySet)
     }
 
     /**

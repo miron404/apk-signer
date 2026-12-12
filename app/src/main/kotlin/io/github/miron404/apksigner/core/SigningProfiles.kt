@@ -123,6 +123,30 @@ object SigningProfiles {
         }
     }
 
+    internal fun checkPermissionCompatibility(
+        info: ApkInfo,
+        installed: InstalledApplication,
+        identity: IdentityMeta,
+        sdk: Int,
+        isOwnedByInstalledPackage: (ApkPermissionDeclaration) -> Boolean,
+    ) {
+        val profile = identity.migration ?: return
+        if (profile.postQuantum == null || sdk < SigningMigration.HYBRID_SDK ||
+            info.packageName != installed.packageName
+        ) return
+        val current = installed.certificates?.singleCurrent ?: return
+        if (current == expectedSigner(identity, sdk)) return
+        val predecessor = profile.history.dropLast(1).firstOrNull { it.fingerprint == current } ?: return
+        if (predecessor.permission) return
+        val conflicts = info.permissionDeclarations.filter(isOwnedByInstalledPackage)
+        require(conflicts.isEmpty()) {
+            val names = conflicts.joinToString { it.name }
+            "Android rejects this hybrid update because the installed app already owns these " +
+                "permission declarations and the signing history does not grant PERMISSION: $names. " +
+                "Keep the app installed and use a build with compatible permission declarations."
+        }
+    }
+
     suspend fun sign(
         vault: Vault,
         identity: IdentityMeta,

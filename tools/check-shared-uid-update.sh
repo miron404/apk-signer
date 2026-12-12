@@ -11,6 +11,7 @@ cd "$(dirname "$0")/.."
 fixture="$PWD/tools/shared-uid-test"
 package=io.github.miron404.apksigner.rotationtest
 admin="$package/.TestAdmin"
+permission_package=io.github.miron404.apksigner.permissiontest
 
 build_fixtures() {
     local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Set ANDROID_HOME or ANDROID_SDK_ROOT}}"
@@ -29,6 +30,21 @@ build_fixtures() {
     done
     "$build_tools/aapt2" link -I "$platform" --manifest "$fixture/PeerManifest.xml" \
         --version-code 1 -o "$output/unsigned-peer.apk"
+    local version permission_name
+    for version in 1 2; do
+        permission_name="$permission_package.SERVICE"
+        [[ "$version" == 1 ]] || permission_name="$permission_name.V2"
+        cat > "$output/PermissionManifest.xml" <<EOF
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="$permission_package">
+    <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="34" />
+    <permission android:name="$permission_name" android:protectionLevel="signature" />
+    <uses-permission android:name="$permission_name" />
+    <application android:hasCode="false" />
+</manifest>
+EOF
+        "$build_tools/aapt2" link -I "$platform" --manifest "$output/PermissionManifest.xml" \
+            --version-code "$version" -o "$output/permission-unsigned-$version.apk"
+    done
 }
 
 probe() {
@@ -87,7 +103,27 @@ verify_update() {
     echo 'Hybrid update preserved the UID, app data and managed profile control.'
 }
 
+verify_permission_update() {
+    local result before after
+    adb install --no-incremental --user 0 "$output/permission-baseline.apk"
+    before="$(adb shell cmd package list packages --user 0 -U "$permission_package")"
+    [[ "$before" == "package:$permission_package uid:"* ]]
+    adb install --no-incremental --user 0 -r "$output/permission-baseline.apk"
+    if result="$(adb install --no-incremental --user 0 -r "$output/permission-conflict.apk" 2>&1)"; then
+        echo 'Android accepted an existing permission declaration without permission capability' >&2
+        return 1
+    fi
+    echo "$result"
+    [[ "$result" == *"INSTALL_FAILED_DUPLICATE_PERMISSION"* &&
+        "$result" == *"attempting to redeclare permission $permission_package.SERVICE "* ]]
+    adb install --no-incremental --user 0 -r "$output/permission-renamed.apk"
+    after="$(adb shell cmd package list packages --user 0 -U "$permission_package")"
+    [[ "$after" == "$before" ]]
+    [[ "$(adb shell dumpsys package "$permission_package")" == *"versionCode=2 "* ]]
+    echo 'Hybrid update preserved the UID with a newly named signature permission.'
+}
+
 case "$1" in
     build) build_fixtures ;;
-    verify) verify_update ;;
+    verify) verify_update; verify_permission_update ;;
 esac
