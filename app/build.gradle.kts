@@ -20,7 +20,7 @@ val keystoreProperties = Properties().apply {
 val hasReleaseSigning = keystoreProperties.getProperty("storeFile") != null
 val requestedVersionCode = providers.gradleProperty("apkSignerVersionCode").orNull?.let {
     requireNotNull(it.toIntOrNull()?.takeIf { code -> code > 0 }) { "apkSignerVersionCode must be a positive integer" }
-} ?: 1
+} ?: 1008
 
 android {
     namespace = "io.github.miron404.apksigner"
@@ -32,7 +32,7 @@ android {
         minSdk = 33
         targetSdk = 35
         versionCode = requestedVersionCode
-        versionName = "1.0.0"
+        versionName = "1.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -60,6 +60,9 @@ android {
             versionNameSuffix = "-debug"
         }
         release {
+            // Keep only ARM64 native libraries if a dependency introduces any.
+            // The current Kotlin/Java app has no native code, so its APK remains ABI-independent.
+            ndk { abiFilters.add("arm64-v8a") }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

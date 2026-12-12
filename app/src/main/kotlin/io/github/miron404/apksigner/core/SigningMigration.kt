@@ -44,16 +44,24 @@ object SigningMigration {
     const val MAX_LINEAGE_BYTES = 256 * 1024
     private const val MAX_GENERATIONS = 32
 
-    private val capabilities = SigningCertificateLineage.SignerCapabilities.Builder(0)
+    private fun capabilities(compatibility: Boolean) = SigningCertificateLineage.SignerCapabilities.Builder(0)
         .setInstalledData(true)
         .setAuth(true)
+        .setSharedUid(compatibility)
+        .setPermission(compatibility)
+        .setRollback(false)
         .build()
 
     fun extend(
         previous: LoadedKeyMaterial,
         successor: LoadedKeyMaterial,
         priorLineage: ByteArray?,
+        compatibility: Boolean = false,
     ): ByteArray {
+        require(!compatibility || priorLineage == null) {
+            "Compatibility mode must start from the original signing identity"
+        }
+        val capabilities = capabilities(compatibility)
         KeyMaterial.requireMatchingKey(previous.privateKey, previous.chain.first())
         val parent = previous.lineageSigner()
         val child = successor.lineageSigner()

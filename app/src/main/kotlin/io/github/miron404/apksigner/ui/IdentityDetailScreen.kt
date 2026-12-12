@@ -86,9 +86,9 @@ fun IdentityDetailScreen(
     ) { target -> target?.let { model.exportLineage(identity, it, postQuantum = true) } }
 
     if (rotating) {
-        RotationDialog(identity, isSelfUpdate, onDismiss = { rotating = false }) { algorithm, pq, fingerprint ->
+        RotationDialog(identity, isSelfUpdate, onDismiss = { rotating = false }) { algorithm, pq, fingerprint, compatibility ->
             rotating = false
-            model.rotateIdentity(identity, algorithm, pq, fingerprint, isSelfUpdate, onRotated)
+            model.rotateIdentity(identity, algorithm, pq, fingerprint, isSelfUpdate, compatibility, onRotated)
         }
     }
     lineageSource?.let { source ->
@@ -290,11 +290,12 @@ private fun RotationDialog(
     identity: IdentityMeta,
     selfUpdate: Boolean,
     onDismiss: () -> Unit,
-    onConfirm: (KeyAlgorithm, KeyAlgorithm?, String) -> Unit,
+    onConfirm: (KeyAlgorithm, KeyAlgorithm?, String, Boolean) -> Unit,
 ) {
     var algorithm by remember { mutableStateOf(KeyAlgorithm.RSA_4096) }
     var hybrid by remember { mutableStateOf(false) }
     var pq by remember { mutableStateOf(KeyAlgorithm.ML_DSA_65) }
+    var compatibility by remember { mutableStateOf(false) }
     var backedUp by remember { mutableStateOf(false) }
     var fingerprint by remember { mutableStateOf(if (selfUpdate) identity.fingerprintSha256 else "") }
     AlertDialog(
@@ -316,6 +317,13 @@ private fun RotationDialog(
                     label = { Text("Hybrid Post-Quantum") })
                 if (hybrid) AlgorithmPicker(pq, KeyAlgorithm.hybridParameters, "Post-quantum parameter set") { pq = it }
                 Text(if (hybrid) "Hybrid verification starts at API 37." else "Classical rotation starts at API 33.")
+                if (identity.migration == null) {
+                    androidx.compose.material3.FilterChip(selected = compatibility, onClick = { compatibility = !compatibility },
+                        label = { Text("Shared UID / permissions compatibility") })
+                    if (compatibility) Text("Grants shared UID and signature-permission capabilities to the old certificate. " +
+                        "Only enable for apps that require them (such as Island/Insular). The old key retains additional trust; rollback stays disabled. " +
+                        "Do not reuse this lineage for unrelated apps.")
+                }
                 Checkbox(checked = backedUp, onCheckedChange = { backedUp = it })
                 Text("I have a verified backup")
             }
@@ -323,7 +331,7 @@ private fun RotationDialog(
         confirmButton = {
             TextButton(
                 enabled = backedUp && SigningMigration.matchesFingerprint(fingerprint, identity.fingerprintSha256),
-                onClick = { onConfirm(algorithm, pq.takeIf { hybrid }, fingerprint) },
+                onClick = { onConfirm(algorithm, pq.takeIf { hybrid }, fingerprint, compatibility) },
             ) { Text("Create successor") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },

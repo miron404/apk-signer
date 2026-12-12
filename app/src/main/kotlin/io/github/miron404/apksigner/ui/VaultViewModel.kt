@@ -190,6 +190,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         hybrid: KeyAlgorithm?,
         expectedFingerprint: String,
         selfUpdateConfirmed: Boolean,
+        compatibility: Boolean = false,
         onCreated: (String) -> Unit,
     ) = run("Creating signing lineage") {
         require(SigningMigration.matchesFingerprint(expectedFingerprint, meta.fingerprintSha256)) {
@@ -206,7 +207,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             require(android.os.Build.VERSION.SDK_INT >= floor) { "This device requires API $floor to switch keys" }
         }
         confirmSensitiveOperation("Rotate signing key", meta.fingerprintSha256)
-        val successor = vault.rotate(meta, algorithm, hybrid)
+        val successor = vault.rotate(meta, algorithm, hybrid, compatibility)
         refresh()
         onCreated(successor.id)
     }

@@ -309,13 +309,16 @@ class Vault(
         source: IdentityMeta,
         algorithm: KeyAlgorithm,
         hybrid: KeyAlgorithm? = null,
-    ): IdentityMeta = mutations.withLock { rotateLocked(source, algorithm, hybrid) }
+        compatibility: Boolean = false,
+    ): IdentityMeta = mutations.withLock { rotateLocked(source, algorithm, hybrid, compatibility) }
 
     private suspend fun rotateLocked(
         source: IdentityMeta,
         algorithm: KeyAlgorithm,
         hybrid: KeyAlgorithm?,
+        compatibility: Boolean = false,
     ): IdentityMeta {
+        require(!compatibility || source.migration == null) { "Select the original signing identity for compatibility mode" }
         require(!algorithm.postQuantum && (hybrid == null || hybrid.postQuantum))
         require(source.migration?.postQuantum == null) { "Migration from a hybrid identity is unavailable" }
         return openLocked(source).use { previous ->
@@ -327,13 +330,13 @@ class Vault(
                 val next = KeyMaterial.generate(request)
                 val lineage = SigningMigration.extend(
                     current, LoadedKeyMaterial(next.keyPair.private, listOf(next.certificate)),
-                    previous.migration?.lineage,
+                    previous.migration?.lineage, compatibility,
                 )
                 val pq = hybrid?.let { KeyMaterial.generate(request.copy(algorithm = it)) }
                 val pqLineage = pq?.let {
                     SigningMigration.extend(
                         current, LoadedKeyMaterial(it.keyPair.private, listOf(it.certificate)),
-                        previous.migration?.lineage,
+                        previous.migration?.lineage, compatibility,
                     )
                 }
                 val profile = SigningMigration.describe(
