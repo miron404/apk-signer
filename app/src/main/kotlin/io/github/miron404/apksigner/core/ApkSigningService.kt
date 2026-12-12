@@ -321,9 +321,10 @@ object ApkSigningService {
     ): ApkSigner.SignerConfig.Builder {
         val material = KeyMaterial.readPkcs12(encoded, keystorePassword, meta.alias)
         SigningMigration.assertCertificate(material.chain.first(), fingerprint)
-        KeyMaterial.requireMatchingKey(material.privateKey, material.chain.first(), postQuantum)
+        val privateKey = KeyMaterial.apkSigningPrivateKey(material.privateKey)
+        KeyMaterial.requireMatchingKey(privateKey, material.chain.first(), postQuantum)
         val chain = if (postQuantum) material.chain.map(ApksigCertificates::normalise) else material.chain
-        return ApkSigner.SignerConfig.Builder(meta.alias, KeyConfig.Jca(material.privateKey), chain)
+        return ApkSigner.SignerConfig.Builder(meta.alias, KeyConfig.Jca(privateKey), chain)
     }
 
     private fun ApkVerifier.Result.V3SchemeSignerInfo.report(scheme: String) =

@@ -21,6 +21,7 @@ import org.bouncycastle.cert.jcajce.JcaX509CertificateHolder
 import org.bouncycastle.cert.jcajce.JcaX509ExtensionUtils
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
 import org.bouncycastle.jcajce.interfaces.MLDSAKey
+import org.bouncycastle.jcajce.interfaces.MLDSAPrivateKey
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 import org.bouncycastle.pkcs.PKCS12PfxPdu
 import org.bouncycastle.pkcs.PKCS12PfxPduBuilder
@@ -289,6 +290,14 @@ object KeyMaterial {
         signature.update(challenge)
         require(signature.verify(proof)) { "The private key does not match its certificate" }
     }
+
+    /**
+     * Android Conscrypt imports ML-DSA signing keys in RFC 9881 seed form. Bouncy Castle's
+     * generated keys can encode both the seed and expanded key. Use the same key's seed
+     * encoding when passing it to apksig, without rewriting the stored PKCS#12.
+     */
+    internal fun apkSigningPrivateKey(privateKey: PrivateKey): PrivateKey =
+        if (privateKey is MLDSAPrivateKey) privateKey.getPrivateKey(true) else privateKey
 
     /** Names the key behind a certificate, for display and for the stored metadata. */
     fun describeKey(publicKey: PublicKey): Pair<String, Int> = when (publicKey) {

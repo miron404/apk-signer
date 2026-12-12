@@ -6,6 +6,11 @@ import io.github.miron404.apksigner.core.KeyAlgorithm
 import io.github.miron404.apksigner.core.KeyMaterial
 import io.github.miron404.apksigner.core.NewIdentityRequest
 import io.github.miron404.apksigner.core.UNKNOWN
+import io.github.miron404.apksigner.core.wipe
+import org.bouncycastle.asn1.ASN1OctetString
+import org.bouncycastle.asn1.ASN1Sequence
+import org.bouncycastle.asn1.ASN1TaggedObject
+import org.bouncycastle.asn1.pkcs.PrivateKeyInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -119,6 +124,38 @@ class KeyMaterialTest {
 
         assertEquals(material.keyPair.private, loaded.privateKey)
         assertEquals(material.certificate, loaded.chain.first())
+    }
+
+    @Test
+    fun `stored ML-DSA keys use RFC 9881 seed encoding at the APK signing boundary`() {
+        for (algorithm in KeyAlgorithm.hybridParameters) {
+            val generated = KeyMaterial.generate(request(algorithm))
+            val password = KeyMaterial.randomKeystorePassword()
+            val pkcs12 = KeyMaterial.writePkcs12("test", generated.keyPair.private, generated.certificate, password)
+            try {
+                val stored = KeyMaterial.readPkcs12(pkcs12, password, "test")
+                val storedEncoding = stored.privateKey.encoded
+                val signingKey = KeyMaterial.apkSigningPrivateKey(stored.privateKey)
+                val signingEncoding = signingKey.encoded
+                try {
+                    val storedInfo = PrivateKeyInfo.getInstance(storedEncoding)
+                    val signingInfo = PrivateKeyInfo.getInstance(signingEncoding)
+                    assertTrue(storedInfo.parsePrivateKey() is ASN1Sequence)
+                    val seed = signingInfo.parsePrivateKey() as ASN1TaggedObject
+                    assertTrue(seed.hasContextTag(0))
+                    assertEquals(32, ASN1OctetString.getInstance(seed, false).octets.size)
+                    assertEquals(storedInfo.privateKeyAlgorithm, signingInfo.privateKeyAlgorithm)
+                    KeyMaterial.requireMatchingKey(signingKey, stored.chain.first(), postQuantum = true)
+                    assertEquals(generated.certificate, stored.chain.first())
+                } finally {
+                    storedEncoding.wipe()
+                    signingEncoding.wipe()
+                }
+            } finally {
+                pkcs12.wipe()
+                password.wipe()
+            }
+        }
     }
 
     @Test
