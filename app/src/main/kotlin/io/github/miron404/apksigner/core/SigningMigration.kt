@@ -71,13 +71,16 @@ object SigningMigration {
         KeyMaterial.requireMatchingKey(previous.privateKey, previous.chain.first())
         val parent = previous.lineageSigner()
         val child = successor.lineageSigner()
+        val capabilities = capabilities(preservePermissions)
         val lineage = if (priorLineage == null) {
+            // Android's hybrid capability check also checks the active classical certificate.
+            // Multiple permission declarations can compare the new pair within the same install.
             SigningCertificateLineage.Builder(parent, child)
-                .setOriginalCapabilities(capabilities(preservePermissions))
-                .setNewCapabilities(capabilities())
+                .setOriginalCapabilities(capabilities)
+                .setNewCapabilities(capabilities)
                 .build()
         } else {
-            read(priorLineage).spawnDescendant(parent, child, capabilities())
+            read(priorLineage).spawnDescendant(parent, child, capabilities)
         }
         return lineage.bytes
     }

@@ -107,9 +107,10 @@ existing rotation history require a coordinated migration.
    manage the work profile, and that the signing profile shows **Migration completed** after
    refreshing installed apps.
 
-Both proofs grant `PERMISSION` to the original certificate so Android can accept the app's
-existing permission declarations. Apps signed by that certificate can retain signature-permission
-trust. Both proofs leave `SHARED_USER_ID` and rollback disabled. The dedicated keys are excluded
+Both proofs grant `PERMISSION` to the original certificate and the two hybrid signers so Android
+can validate the app's existing permissions during rotation and subsequent updates. Apps signed
+by the original certificate can retain signature-permission trust. Both proofs leave
+`SHARED_USER_ID` and rollback disabled. The dedicated keys are excluded
 from shared-pair selection and Bulk signing migration. Android PackageManager makes the
 installation decision.
 

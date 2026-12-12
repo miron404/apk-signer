@@ -21,7 +21,7 @@ build_fixtures() {
     "$build_tools/d8" --min-api 33 --lib "$platform" --output "$output/dex" \
         "$classes/ProbeReceiver.class" "$classes/TestAdmin.class"
     "$build_tools/aapt2" compile --dir "$fixture/res" -o "$output/resources.zip"
-    for version in 1 2 3; do
+    for version in 1 2 3 4; do
         "$build_tools/aapt2" link -I "$platform" --manifest "$fixture/AndroidManifest.xml" \
             --version-code "$version" -o "$output/payload-$version.apk" "$output/resources.zip"
         zip -qj "$output/payload-$version.apk" "$output/dex/classes.dex"
@@ -71,6 +71,10 @@ verify_update() {
     [[ "$(check_state "$(probe 0)" 3 false personal-data "$terminal")" == "$personal_uid" ]]
     [[ "$(check_state "$(probe "$work_user" --es profile_name Rotation-Updated)" 3 true work-data "$terminal")" == "$work_uid" ]]
     adb shell pm list users | grep -q 'Rotation-Updated'
+    adb install --no-incremental --user 0 -r -t "$output/hybrid-follow-up.apk"
+    [[ "$(check_state "$(probe 0)" 4 false personal-data "$terminal")" == "$personal_uid" ]]
+    [[ "$(check_state "$(probe "$work_user" --es profile_name Rotation-Follow-Up)" 4 true work-data "$terminal")" == "$work_uid" ]]
+    adb shell pm list users | grep -q 'Rotation-Follow-Up'
     adb shell dpm list-owners | grep -q "$package"
     echo 'Hybrid update preserved the UID, app data and managed profile control.'
 }

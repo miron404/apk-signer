@@ -17,10 +17,11 @@ internal object SharedUidMigration {
     fun validateProfile(identity: IdentityMeta) {
         val scope = identity.sharedUidScope ?: return
         val profile = requireNotNull(identity.migration) { "Shared UID requires a signing lineage" }
-        val source = profile.history.firstOrNull()
+        val pq = requireNotNull(profile.postQuantum) { "Shared UID requires a hybrid signer" }
         require(scope.isNotBlank() && scope.length <= 255 && identity.packages.size == 1 &&
-            identity.keyOwnerId == null && profile.postQuantum != null && profile.history.size == 2 &&
-            source?.installedData == true && source.permission && !source.sharedUid && !source.rollback) {
+            identity.keyOwnerId == null && profile.history.size == 2 && (profile.history + pq).all {
+                it.installedData && it.permission && !it.sharedUid && !it.rollback
+            }) {
             "Invalid package scope or capabilities for a shared UID signing profile"
         }
     }

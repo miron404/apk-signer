@@ -751,8 +751,8 @@ class VaultTest {
         val old = migration.history.first()
         assertTrue(old.installedData && old.permission)
         assertFalse(old.sharedUid || old.rollback)
-        assertFalse(migration.history.last().permission)
-        assertFalse(requireNotNull(migration.postQuantum).permission)
+        assertTrue(migration.history.last().permission)
+        assertTrue(requireNotNull(migration.postQuantum).permission)
         val reopened = Vault(root, keyStore, settings).also { it.repair() }
         assertEquals(profile, reopened.list(strict = true).single { it.id == profile.id })
         reopened.open(profile).use { portable -> assertEquals(scope, portable.meta.sharedUidScope) }
@@ -813,6 +813,13 @@ class VaultTest {
             assertTrue(SigningProfiles.matchesProfile(signed, profile))
             assertEquals(listOf(profile.id), SigningProfiles.candidates(signed, reopened.list()).map { it.id })
             assertTrue(SigningProfiles.matchesSource(ApplicationCertificates.inspect(baseline, 37), source))
+            val nextUpdate = File(directory, "unsigned-4.apk")
+            val migratedApp = app.copy(versionCode = 3, certificates = requireNotNull(signed.certificates))
+            SharedUidMigration.validateUpdate(ApplicationCertificates.inspect(nextUpdate, 37),
+                migratedApp, profile, reopened.list(), 37)
+            val followUp = File(directory, "hybrid-follow-up.apk")
+            SigningProfiles.sign(reopened, profile, nextUpdate, followUp, null, options)
+            assertTrue(SigningProfiles.verifyOutput(followUp, null, profile, 37, migratedApp).v32)
             File(directory, "source.sha256").writeText(source.fingerprintSha256)
             File(directory, "terminal.sha256").writeText(requireNotNull(migration.postQuantum).fingerprint)
         }
