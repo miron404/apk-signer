@@ -7,6 +7,10 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.miron404.apksigner.container
+import io.github.miron404.apksigner.core.ApkCertificateEvidence
+import io.github.miron404.apksigner.core.ApplicationCertificates
+import io.github.miron404.apksigner.core.MigrationStatus
+import io.github.miron404.apksigner.core.SigningProfiles
 import io.github.miron404.apksigner.core.ApkInfo
 import io.github.miron404.apksigner.core.ApkSigningService
 import io.github.miron404.apksigner.core.AuthCancelledException
@@ -30,6 +34,9 @@ data class SignUiState(
     val sourceName: String? = null,
     val apkInfo: ApkInfo? = null,
     val selfUpdate: Boolean = false,
+    val automatic: Boolean = false,
+    val evidence: ApkCertificateEvidence? = null,
+    val candidateIds: List<String> = emptyList(),
     val selectedIdentityId: String? = null,
     val schemes: SignatureSchemes = SignatureSchemes(),
     val realign: Boolean = true,
@@ -51,6 +58,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
     private val container = application.container
     private val workDir = java.nio.file.Files.createTempDirectory(application.cacheDir.toPath(), "signing-").toFile()
     private val selfUpdate = SelfUpdate(application)
+    private val certificates = ApplicationCertificates(application)
     private val inputFile = File(workDir, "input.apk")
     private val outputFile = File(workDir, "output.apk")
     private val idsigFile = File(workDir, "output.apk.idsig")
@@ -64,6 +72,23 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
         if (_state.value.busy != null) return
         _state.update { it.copy(selectedIdentityId = id) }
         invalidateResult()
+    }
+
+    fun setAutomatic(value: Boolean) {
+        if (_state.value.busy != null) return
+        _state.update { it.copy(automatic = value, selectedIdentityId = null) }
+        if (value) updateCandidates()
+        invalidateResult()
+    }
+
+    private fun updateCandidates() {
+        val evidence = _state.value.evidence
+        val candidates = evidence?.let { SigningProfiles.candidates(it, container.vault.list()) }
+            .orEmpty().map { it.id }
+        _state.update {
+            it.copy(candidateIds = candidates,
+                selectedIdentityId = if (it.automatic) candidates.singleOrNull() else it.selectedIdentityId)
+        }
     }
 
     fun setSchemes(schemes: SignatureSchemes) {
@@ -91,7 +116,8 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
         inputFile.delete()
         _state.update {
             it.copy(sourceName = null, apkInfo = null, selfUpdate = false, report = null,
-                signedReady = false, idsigReady = false)
+                signedReady = false, idsigReady = false, evidence = null, candidateIds = emptyList(),
+                selectedIdentityId = it.selectedIdentityId.takeUnless { _ -> it.automatic })
         }
         val name = withContext(Dispatchers.IO) { displayName(source) } ?: "input.apk"
         val info = try {
@@ -101,8 +127,12 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
             inputFile.delete()
             throw error
         }
+        val evidence = withContext(Dispatchers.IO) {
+            if (info.minSdkVersion <= Build.VERSION.SDK_INT) ApplicationCertificates.inspect(inputFile) else null
+        }
         _state.update {
             it.copy(
+                evidence = evidence,
                 sourceName = name,
                 apkInfo = info,
                 selfUpdate = info.packageName == getApplication<Application>().packageName,
@@ -112,6 +142,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                 suggestedName = name.removeSuffix(".apk") + "-signed.apk",
             )
         }
+        updateCandidates()
     }
 
     fun verifyInput() = run("Verifying APK") {
@@ -121,11 +152,39 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(report = report, signedReady = false, idsigReady = false) }
     }
 
-    fun sign(identity: IdentityMeta, selfUpdateConfirmed: Boolean = false) = run("Signing") {
+    fun sign(
+        identity: IdentityMeta,
+        selfUpdateConfirmed: Boolean = false,
+        migrationConfirmed: Boolean = false,
+    ) = run("Signing") {
         val info = requireNotNull(_state.value.apkInfo) { "Choose an APK first" }
         require(inputFile.isFile)
+        SigningProfiles.assertStandalone(info)
         val current = _state.value
         val profile = identity.migration
+        if (profile != null) {
+            require(info.sharedUserId == null) { "Shared UID requires separate review" }
+            require(migrationConfirmed || selfUpdateConfirmed) { "Confirm the signing profile" }
+            val evidence = current.evidence
+            val choices = evidence?.let { SigningProfiles.candidates(it, container.vault.list()) }.orEmpty()
+            if (current.automatic) require(choices.any { it.id == identity.id }) {
+                "Select an explicit identity if a trustworthy profile cannot be resolved"
+            }
+            if (evidence != null && !evidence.report.unsigned && profile.postQuantum != null && !current.selfUpdate) {
+                require(choices.any { it.id == identity.id }) {
+                    "The signed APK does not match this hybrid profile's source or terminal signing history"
+                }
+            }
+            val app = info.packageName?.let { onDevice -> withContext(Dispatchers.IO) { certificates.installed(onDevice) } }
+            if (app != null) {
+                val status = SigningProfiles.status(app, identity, Build.VERSION.SDK_INT)
+                require(status in setOf(MigrationStatus.Completed, MigrationStatus.Hybrid, MigrationStatus.Classical,
+                    MigrationStatus.ProfileCreated, MigrationStatus.UpdateRequired) &&
+                    app.sharedUserId == null && !app.requiresSplits) {
+                    "The selected signing history does not match this installed application"
+                }
+            }
+        }
         val options = SignOptions(
             schemes = if (profile == null) current.schemes else current.schemes.copy(
                 v3 = true, v4 = current.schemes.v4 && profile.postQuantum == null,
@@ -135,60 +194,32 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
         require(options.schemes.any) { "Select at least one signature scheme" }
         val installed = if (current.selfUpdate) {
             require(selfUpdateConfirmed) { "Confirm self-update and back up the vault first" }
+            val self = selfUpdate.installed()
+            selfUpdate.checkCandidate(inputFile, info, self)
+            container.authenticator.authenticate(null, "Sign APK Signer's update", info.packageName.orEmpty(),
+                container.vault.state().policy.allowDeviceCredential)
             selfUpdate.installed().also { selfUpdate.checkCandidate(inputFile, info, it) }
         } else null
-        val expected = when {
-            profile == null -> identity.fingerprintSha256
-            profile.postQuantum != null && Build.VERSION.SDK_INT >= SigningMigration.HYBRID_SDK ->
-                profile.postQuantum.fingerprint
-            profile.postQuantum != null -> profile.fallbackFingerprint
-            else -> identity.fingerprintSha256
-        }
+        val expected = SigningProfiles.expectedSigner(identity, Build.VERSION.SDK_INT)
 
         if (installed != null && installed.fingerprint != expected) {
-            require(profile != null && profile.history.dropLast(1).any { it.fingerprint == installed.fingerprint && it.installedData }) {
-                "The selected identity cannot update the installed signing certificate"
-            }
+            require(profile != null && profile.history.dropLast(1).any {
+                it.fingerprint == installed.fingerprint && it.installedData
+            }) { "The selected identity cannot update the installed signing certificate" }
         }
         discardOutputs()
         _state.update { it.copy(report = null, signedReady = false, idsigReady = false) }
-        val identities = container.vault.list()
-        fun find(fingerprint: String) = identities.firstOrNull { it.fingerprintSha256 == fingerprint }
-            ?: error("Required classical key is missing from the vault")
 
         try {
-            container.vault.unlock(identity).use { unlocked ->
-                val root = profile?.let { container.vault.unlock(find(it.rootFingerprint)) }
-                root.use {
-                    val fallback = profile?.takeIf { it.postQuantum != null && it.rootFingerprint != it.fallbackFingerprint }
-                        ?.let { container.vault.unlock(find(it.fallbackFingerprint)) }
-                    fallback.use {
-                        withContext(Dispatchers.Default) {
-                            ApkSigningService.sign(
-                                identity = unlocked, input = inputFile, output = outputFile,
-                                v4Output = idsigFile.takeIf { options.schemes.v4 }, options = options,
-                                root = root, fallback = fallback,
-                            )
-                        }
-                    }
-                }
-            }
+            val idsig = idsigFile.takeIf { options.schemes.v4 }
+            SigningProfiles.sign(container.vault, identity, inputFile, outputFile, idsig, options)
             val report = withContext(Dispatchers.Default) {
-                val verified = ApkSigningService.verify(outputFile, idsigFile.takeIf { options.schemes.v4 })
-                if (verified.verified) {
-                    if (profile?.postQuantum != null) {
-                        require(verified.v32 &&
-                            verified.signers.singleOrNull()?.fingerprintSha256 == profile.postQuantum.fingerprint) {
-                            "The output is missing the requested v3.2 hybrid signature"
-                        }
-                    } else if (profile != null) {
-                        require(verified.v31 && verified.signers.singleOrNull()?.fingerprintSha256 == identity.fingerprintSha256) {
-                            "The output is missing the requested v3.1 rotated signature"
-                        }
+                SigningProfiles.verifyOutput(outputFile, idsig, identity, Build.VERSION.SDK_INT).also {
+                    if (it.verified && installed != null) {
+                        require(selfUpdate.installed() == installed) { "Installed APK Signer changed during signing" }
+                        selfUpdate.verifyCandidate(outputFile, installed, expected)
                     }
-                    if (installed != null) selfUpdate.verifyCandidate(outputFile, installed, expected)
                 }
-                verified
             }
             _state.update {
                 it.copy(report = report, signedReady = report.verified, idsigReady = report.verified && idsigFile.isFile,

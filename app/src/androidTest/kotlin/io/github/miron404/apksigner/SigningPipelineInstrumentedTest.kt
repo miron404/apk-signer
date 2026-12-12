@@ -4,6 +4,8 @@ import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.miron404.apksigner.core.ApkSigningService
+import io.github.miron404.apksigner.core.ApplicationCertificates
+import io.github.miron404.apksigner.core.SigningProfiles
 import io.github.miron404.apksigner.core.Bc
 import io.github.miron404.apksigner.core.DistinguishedName
 import io.github.miron404.apksigner.core.IdentityMeta
@@ -155,6 +157,52 @@ class SigningPipelineInstrumentedTest {
         val report = ApkSigningService.verify(apk, null, minSdkOverride = sdk, maxSdk = sdk)
         assertTrue(report.errors.toString(), report.verified)
         assertEquals(report.signers.single().fingerprintSha256, SelfUpdate(context).installed().fingerprint)
+    }
+
+    @Test
+    fun packageManagerAndVerifiedApkExposeTheSameCurrentCertificate() {
+        val installed = requireNotNull(ApplicationCertificates(context).installed(context.packageName))
+        val evidence = ApplicationCertificates.inspect(File(context.applicationInfo.sourceDir))
+        assertEquals(installed.packageName, evidence.info.packageName)
+        assertEquals(installed.versionCode, evidence.info.versionCode)
+        assertEquals(installed.certificates?.current, evidence.certificates?.current)
+        assertTrue(requireNotNull(installed.certificates).algorithms.isNotEmpty())
+        assertEquals(SelfUpdate(context).installed().fingerprint, evidence.certificates?.singleCurrent)
+    }
+
+    @Test
+    fun hybridCertificateDetectionUsesTheAndroidVersionAndRetainsIndependentAncestry() {
+        val input = File(context.applicationInfo.sourceDir)
+        identity(KeyAlgorithm.RSA_4096).use { classical ->
+            identity(KeyAlgorithm.ML_DSA_87).use { pq ->
+                fun load(key: UnlockedIdentity) = KeyMaterial.readPkcs12(key.pkcs12, key.keystorePassword, key.meta.alias)
+                for (rootAlgorithm in listOf(KeyAlgorithm.RSA_2048, KeyAlgorithm.EC_P256)) {
+                    identity(rootAlgorithm).use { root ->
+                        val parent = load(root)
+                        val history = SigningMigration.extend(parent, load(classical), null)
+                        val pqKey = load(pq)
+                        val pqHistory = SigningMigration.extend(parent, pqKey, null)
+                        val profile = SigningMigration.describe(SigningMigration.read(history), SigningMigration.read(pqHistory))
+                        val target = classical.meta.copy(migration = profile)
+                        val pqStore = KeyMaterial.writePkcs12(target.alias, pqKey.privateKey, pqKey.chain.first(),
+                            classical.keystorePassword)
+                        val output = File(workDir, "${rootAlgorithm.name}-shared.apk")
+                        UnlockedIdentity(target, classical.keystorePassword.copyOf(), classical.pkcs12.copyOf(),
+                            MigrationMaterial(history, pqHistory, pqStore)).use { hybrid ->
+                            ApkSigningService.sign(hybrid, input, output, null,
+                                SignOptions(SignatureSchemes(v1 = false, v2 = true, v3 = true, v4 = false)), root)
+                        }
+                        val older = ApplicationCertificates.inspect(output, 36)
+                        val current = ApplicationCertificates.inspect(output, 37)
+                        assertEquals(root.meta.fingerprintSha256, older.certificates?.singleCurrent)
+                        assertEquals(pq.meta.fingerprintSha256, current.certificates?.singleCurrent)
+                        assertEquals(listOf(root.meta.fingerprintSha256, classical.meta.fingerprintSha256,
+                            pq.meta.fingerprintSha256), current.certificates?.history)
+                        assertTrue(SigningProfiles.matchesProfile(current, target))
+                    }
+                }
+            }
+        }
     }
 
     private fun request(algorithm: KeyAlgorithm) = NewIdentityRequest(

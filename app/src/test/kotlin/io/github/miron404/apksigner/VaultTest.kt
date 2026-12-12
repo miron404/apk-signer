@@ -1,7 +1,14 @@
 package io.github.miron404.apksigner
 
 import io.github.miron404.apksigner.core.Aead
+import com.android.apksig.ApkSigner
+import com.android.apksig.KeyConfig
 import io.github.miron404.apksigner.core.ApkSigningService
+import io.github.miron404.apksigner.core.ApplicationCertificates
+import io.github.miron404.apksigner.core.CertificateSnapshot
+import io.github.miron404.apksigner.core.InstalledApplication
+import io.github.miron404.apksigner.core.MigrationStatus
+import io.github.miron404.apksigner.core.SigningProfiles
 import io.github.miron404.apksigner.core.AuthPolicy
 import io.github.miron404.apksigner.core.BackupArchive
 import io.github.miron404.apksigner.core.Bc
@@ -563,6 +570,176 @@ class VaultTest {
         assertEquals(successor.migration, imported.migration)
         transferred.rekey(AuthPolicy(30, true))
         assertTrue(transferred.open(imported).use { it.migration != null })
+    }
+
+    @Test
+    fun `independent RSA and ECDSA sources reuse both exact hybrid certificates`() = runTest {
+        val fixture = signingFixture()
+        vault.ensureMasterKey()
+        val sources = listOf(KeyAlgorithm.RSA_2048, KeyAlgorithm.RSA_2048, KeyAlgorithm.RSA_4096, KeyAlgorithm.EC_P256)
+            .mapIndexed { i, algorithm -> vault.create(request("source$i").copy(algorithm = algorithm)) }
+        val pair = vault.rotate(sources.first(), KeyAlgorithm.RSA_4096, KeyAlgorithm.ML_DSA_87,
+            setOf("test.source0"))
+        val profiles = sources.drop(1).mapIndexed { i, source ->
+            vault.rotateToExisting(source, pair, setOf("test.source${i + 1}"))
+        }
+        val certs = listOf(pair.fingerprintSha256, pair.migration!!.postQuantum!!.fingerprint)
+        for ((source, profile) in sources.zip(listOf(pair) + profiles)) {
+            val output = signMigration(fixture, source, profile)
+            val report = SigningProfiles.verifyOutput(output, null, profile, 37)
+            assertTrue(report.verified && report.v32)
+            assertEquals(certs.toSet(), report.schemeSigners.filter { it.scheme.startsWith("v3.2") }
+                .map { it.signer!!.fingerprintSha256 }.toSet())
+            assertEquals(listOf(source.fingerprintSha256, certs[0], certs[1]),
+                ApplicationCertificates.inspect(output, 37).certificates?.history)
+            assertEquals(source.fingerprintSha256, checkSigner(output, 36, source.fingerprintSha256)
+                .signers.single().fingerprintSha256)
+            for (sdk in listOf(33, 36, 37)) {
+                val detected = ApplicationCertificates.inspect(output, sdk)
+                assertEquals(listOf(profile.id), SigningProfiles.candidates(detected, vault.list()).map { it.id })
+            }
+            if (profile.keyOwnerId != null) {
+                vault.open(profile).use {
+                    assertTrue(it.pkcs12.isEmpty() && it.keystorePassword.isEmpty() && it.migration!!.pqPkcs12 == null)
+                }
+                vault.open(pair).use { owner ->
+                    vault.unlock(profile).use { unlocked ->
+                        assertArrayEquals(owner.pkcs12, unlocked.pkcs12)
+                        assertArrayEquals(owner.migration!!.pqPkcs12, unlocked.migration!!.pqPkcs12)
+                    }
+                }
+            }
+        }
+        val wrong = profiles.first()
+        assertThrows(IllegalArgumentException::class.java) {
+            kotlinx.coroutines.runBlocking {
+                signMigration(fixture, sources.first(), wrong)
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            kotlinx.coroutines.runBlocking { vault.delete(pair.id) }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            kotlinx.coroutines.runBlocking { vault.delete(sources[1].id) }
+        }
+    }
+
+    @Test
+    fun `interrupted bulk profile resumes with the same owner and restores its dependency graph`() = runTest {
+        vault.ensureMasterKey()
+        val a = vault.create(request("a"))
+        val b = vault.create(request("b"))
+        val owner = vault.rotate(a, KeyAlgorithm.EC_P384, KeyAlgorithm.ML_DSA_65, setOf("test.a"))
+        keyStore.failWrap = true
+        assertThrows(IllegalStateException::class.java) {
+            kotlinx.coroutines.runBlocking { vault.rotateToExisting(b, owner, setOf("test.b")) }
+        }
+        keyStore.failWrap = false
+        val restarted = Vault(root, keyStore, settings).also { it.repair() }
+        assertEquals(setOf(a, b, owner), restarted.list().toSet())
+        val profile = restarted.rotateToExisting(b, owner, setOf("test.b"))
+        val reused = restarted.rotateToExisting(b, owner, setOf("test.other.b"))
+        assertEquals(profile.id, reused.id)
+        assertEquals(setOf("test.b", "test.other.b"), reused.packages)
+        val pass = "test-shared-archive".toCharArray()
+        val records = listOf(reused, owner, b, a).map { restarted.open(it) }
+        val archive = try { BackupArchive.create(records, pass) } finally { records.forEach { it.close() } }
+        val restored = Vault(temporaryFolder.newFolder("restoredProfiles"), FakeKeyStore(), FakeSettings())
+        restored.ensureMasterKey()
+        val entries = BackupArchive.open(archive, pass)
+        try {
+            assertThrows(IllegalArgumentException::class.java) {
+                kotlinx.coroutines.runBlocking { restored.restore(entries.last(), false) }
+            }
+            entries.forEach { assertTrue(restored.restore(it, false)) }
+            assertEquals(setOf(a, b, reused, owner), restored.list().toSet())
+            restored.unlock(reused).use { resolved ->
+                assertTrue(resolved.pkcs12.isNotEmpty())
+                assertTrue(resolved.migration!!.pqPkcs12!!.isNotEmpty())
+            }
+        } finally {
+            entries.forEach { it.close() }
+        }
+    }
+
+    @Test
+    fun `certificate detection distinguishes the current signer from history and multiple signers`() = runTest {
+        val fixture = signingFixture()
+        vault.ensureMasterKey()
+        val a = vault.create(request("a"))
+        val b = vault.create(request("b"))
+        val successor = vault.rotate(a, KeyAlgorithm.EC_P256, packages = setOf("test.classical"))
+        val signed = signMigration(fixture, a, successor)
+        val snapshot = requireNotNull(ApplicationCertificates.inspect(signed, 33).certificates)
+        assertFalse(snapshot.matchesSource(a))
+        assertTrue(snapshot.matchesSource(successor))
+        assertFalse(snapshot.matchesSource(b))
+        val application = InstalledApplication("test.classical", "Test", null, "2", 2L, snapshot, false, null)
+        assertEquals(MigrationStatus.Historical, SigningProfiles.status(application, a, 33))
+        assertEquals(MigrationStatus.Completed, SigningProfiles.status(application, successor, 33))
+
+        val multi = File(temporaryFolder.root, "two-signers.apk")
+        val configs = listOf(a, b).map { meta ->
+            vault.open(meta).use {
+                val key = KeyMaterial.readPkcs12(it.pkcs12, it.keystorePassword, meta.alias)
+                ApkSigner.SignerConfig.Builder(meta.alias, KeyConfig.Jca(key.privateKey), key.chain).build()
+            }
+        }
+        ApkSigner.Builder(configs).setInputApk(fixture).setOutputApk(multi)
+            .setV1SigningEnabled(false).setV2SigningEnabled(true).setV3SigningEnabled(false)
+            .setV4SigningEnabled(false).build().sign()
+        val multiple = ApplicationCertificates.inspect(multi, 37)
+        val current = requireNotNull(multiple.certificates)
+        assertEquals(setOf(a.fingerprintSha256, b.fingerprintSha256), current.current.toSet())
+        assertNull(current.singleCurrent)
+        assertTrue(SigningProfiles.candidates(multiple, vault.list()).isEmpty())
+        assertEquals(MigrationStatus.Unsupported, SigningProfiles.status(application.copy(certificates = current), a, 37))
+
+        val certificate = KeyMaterial.fromPem(a.certificatePem)
+        val expected = java.security.MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
+            .joinToString(":") { "%02X".format(it) }
+        assertEquals(expected, a.fingerprintSha256)
+        assertTrue(CertificateSnapshot(listOf(expected), emptyList()).matchesSource(a))
+    }
+
+    @Test
+    fun `unsigned APK uses only an explicitly saved package association`() = runTest {
+        val fixture = signingFixture()
+        val unsigned = File(temporaryFolder.root, "unsigned.apk")
+        java.util.zip.ZipFile(fixture).use { zip ->
+            java.util.zip.ZipOutputStream(unsigned.outputStream()).use { output ->
+                zip.entries().asSequence().filterNot { it.name.startsWith("META-INF/") }.forEach { entry ->
+                    output.putNextEntry(java.util.zip.ZipEntry(entry.name))
+                    zip.getInputStream(entry).use { it.copyTo(output) }
+                    output.closeEntry()
+                }
+            }
+        }
+        val evidence = ApplicationCertificates.inspect(unsigned, 37)
+        assertTrue(evidence.report.errors.toString(), evidence.report.unsigned)
+        assertNull(evidence.certificates)
+        vault.ensureMasterKey()
+        val source = vault.create(request("unsigned-source"))
+        val unrelated = vault.create(request("other-source"))
+        val saved = vault.rotate(source, KeyAlgorithm.EC_P256, KeyAlgorithm.ML_DSA_65,
+            setOf(requireNotNull(evidence.info.packageName)))
+        vault.rotateToExisting(unrelated, saved, setOf("test.different"))
+        assertEquals(listOf(saved.id), SigningProfiles.candidates(evidence, vault.list()).map { it.id })
+        assertTrue(SigningProfiles.candidates(
+            evidence.copy(report = evidence.report.copy(unsigned = false)), vault.list(),
+        ).isEmpty())
+    }
+
+    @Test
+    fun `new DSA and P-521 hybrid keys verify with the supported parameter sets`() = runTest {
+        val fixture = signingFixture()
+        vault.ensureMasterKey()
+        val original = vault.create(request("supported"))
+        for (algorithm in listOf(KeyAlgorithm.DSA_2048, KeyAlgorithm.EC_P521)) {
+            val owner = vault.rotate(original, algorithm, KeyAlgorithm.ML_DSA_65)
+            val output = signMigration(fixture, original, owner)
+            assertTrue(SigningProfiles.verifyOutput(output, null, owner, 37).v32)
+        }
     }
 
     private fun signingFixture(): File {

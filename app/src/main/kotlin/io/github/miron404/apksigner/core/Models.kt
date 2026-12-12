@@ -66,6 +66,8 @@ enum class KeyAlgorithm(
     RSA_4096("RSA 4096", "RSA", "SHA512withRSA", 4096),
     EC_P256("ECDSA P-256", "EC", "SHA256withECDSA", 256, "secp256r1"),
     EC_P384("ECDSA P-384", "EC", "SHA384withECDSA", 384, "secp384r1"),
+    EC_P521("ECDSA P-521", "EC", "SHA512withECDSA", 521, "secp521r1"),
+    DSA_2048("DSA 2048", "DSA", "SHA256withDSA", 2048),
     ML_DSA_65("ML-DSA-65", "ML-DSA-65", "ML-DSA-65", postQuantum = true),
     ML_DSA_87("ML-DSA-87", "ML-DSA-87", "ML-DSA-87", postQuantum = true);
 
@@ -106,7 +108,12 @@ data class IdentityMeta(
     val certificatePem: String,
     val fingerprintSha256: String,
     val migration: MigrationProfile? = null,
-)
+    val keyOwnerId: String? = null,
+    val packages: Set<String> = emptySet(),
+) {
+    val hybridOwnerId: String? get() =
+        if (migration?.postQuantum != null) keyOwnerId ?: id else null
+}
 
 /** Secrets for one identity. Only ever exists in memory, and only inside an authenticated scope. */
 class UnlockedIdentity(

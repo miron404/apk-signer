@@ -40,6 +40,7 @@ fun IdentitiesScreen(
     onCreate: () -> Unit,
     onOpen: (String) -> Unit,
     onSign: () -> Unit,
+    onBulk: () -> Unit,
     onSettings: () -> Unit,
 ) {
     val state by model.state.collectAsStateWithLifecycle()
@@ -79,6 +80,9 @@ fun IdentitiesScreen(
                 )
             }
             StorageBanner(state)
+            androidx.compose.material3.OutlinedButton(onClick = onBulk, modifier = Modifier.padding(horizontal = 16.dp)) {
+                Text("Bulk signing migration")
+            }
             if (state.identities.isEmpty()) {
                 EmptyIdentities()
             } else {
@@ -86,8 +90,26 @@ fun IdentitiesScreen(
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    items(state.identities, key = { it.id }) { identity ->
-                        IdentityCard(identity) { onOpen(identity.id) }
+                    val shared = state.identities.filter { it.hybridOwnerId == it.id }
+                    val profiles = state.identities.filter { it.migration != null }
+                    val classical = state.identities.filter { it.migration == null }
+                    if (shared.isNotEmpty()) {
+                        item { Text("Shared hybrid identities", style = MaterialTheme.typography.titleMedium) }
+                        items(shared, key = { "owner-" + it.id }) { identity ->
+                            IdentityCard(identity) { onOpen(identity.id) }
+                        }
+                    }
+                    if (profiles.isNotEmpty()) {
+                        item { Text("Signing profiles", style = MaterialTheme.typography.titleMedium) }
+                        items(profiles, key = { "profile-" + it.id }) { identity ->
+                            IdentityCard(identity) { onOpen(identity.id) }
+                        }
+                    }
+                    if (classical.isNotEmpty()) {
+                        item { Text("Classical identities", style = MaterialTheme.typography.titleMedium) }
+                        items(classical, key = { "classical-" + it.id }) { identity ->
+                            IdentityCard(identity) { onOpen(identity.id) }
+                        }
                     }
                 }
             }

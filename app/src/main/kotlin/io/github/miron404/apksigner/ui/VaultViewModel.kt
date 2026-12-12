@@ -6,6 +6,11 @@ import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.miron404.apksigner.container
+import io.github.miron404.apksigner.core.ApkCertificateEvidence
+import io.github.miron404.apksigner.core.ApplicationCertificates
+import io.github.miron404.apksigner.core.InstalledApplication
+import io.github.miron404.apksigner.core.RotationEvidence
+import io.github.miron404.apksigner.core.SigningProfiles
 import io.github.miron404.apksigner.core.AuthCancelledException
 import io.github.miron404.apksigner.core.AuthPolicy
 import io.github.miron404.apksigner.core.BackupArchive
@@ -38,6 +43,9 @@ data class VaultUiState(
     /** An APK handed to the app from outside, waiting to be picked up by the signing screen. */
     val incomingApk: Uri? = null,
     val installedFingerprint: String? = null,
+    val installedApps: List<InstalledApplication>? = null,
+    val scanning: Boolean = false,
+    val scanError: String? = null,
     val busy: String? = null,
     val message: String? = null,
     val error: String? = null,
@@ -49,6 +57,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     private val vault = container.vault
     private val settings = container.settings
     private val selfUpdate = SelfUpdate(application)
+    private val certificates = ApplicationCertificates(application)
 
     private val _state = MutableStateFlow(VaultUiState())
     val state: StateFlow<VaultUiState> = _state.asStateFlow()
@@ -184,30 +193,91 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(message = "Deleted ${meta.label}") }
     }
 
+    fun scanInstalled() = viewModelScope.launch {
+        if (_state.value.scanning) return@launch
+        _state.update { it.copy(scanning = true, scanError = null) }
+        try {
+            val apps = withContext(Dispatchers.IO) { certificates.scan() }
+            _state.update { it.copy(installedApps = apps) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            _state.update { it.copy(installedApps = null, scanError = error.message ?: "Application not visible") }
+        } finally {
+            _state.update { it.copy(scanning = false) }
+        }
+    }
+
+    suspend fun readApkCertificate(uri: Uri): ApkCertificateEvidence =
+        withContext(Dispatchers.IO) { certificates.fromUri(uri) }
+
     fun rotateIdentity(
         meta: IdentityMeta,
         algorithm: KeyAlgorithm,
         hybrid: KeyAlgorithm?,
-        expectedFingerprint: String,
+        owner: IdentityMeta?,
+        evidence: RotationEvidence,
         selfUpdateConfirmed: Boolean,
+        sharingConfirmed: Boolean,
         onCreated: (String) -> Unit,
     ) = run("Creating signing lineage") {
-        require(SigningMigration.matchesFingerprint(expectedFingerprint, meta.fingerprintSha256)) {
-            "Enter the source certificate fingerprint to confirm the migration"
-        }
-        val installed = runCatching { selfUpdate.installed() }.getOrNull()
-        if (meta.label.equals("selfupdate", ignoreCase = true) || selfUpdateConfirmed ||
-            installed?.fingerprint == meta.fingerprintSha256
-        ) {
-            require(selfUpdateConfirmed && installed?.fingerprint == meta.fingerprintSha256) {
-                "Self-update migration requires the current installed certificate and a backup confirmation"
+        val myPackage = getApplication<Application>().packageName
+        val ownCertificate = runCatching { selfUpdate.installed().fingerprint }.getOrNull()
+        val ownIdentity = SigningProfiles.isSelfUpdateIdentity(meta, vault.list(), myPackage, ownCertificate)
+        val ownTarget = owner?.let { candidate ->
+            vault.list().any { it.hybridOwnerId == candidate.id &&
+                SigningProfiles.isSelfUpdateIdentity(it, vault.list(), myPackage, ownCertificate) }
+        } == true
+        require(owner == null || sharingConfirmed) { "Confirm the risks of sharing both hybrid keys" }
+        require(!ownTarget || ownIdentity) { "Choose a hybrid identity separate from APK Signer's update keys" }
+
+        suspend fun verifyEvidence(): Set<String> = withContext(Dispatchers.IO) {
+            val packageName = when (evidence) {
+                is RotationEvidence.Installed -> {
+                    val app = requireNotNull(certificates.installed(evidence.application.packageName)) { "Application not visible" }
+                    require(app.sharedUserId == null && !app.requiresSplits) { "Shared UID or split installation requires separate review" }
+                    require(app.certificates?.matchesSource(meta) == true) { "The installed certificate or signing history changed" }
+                    app.packageName
+                }
+                is RotationEvidence.Archive -> {
+                    val apk = certificates.fromUri(evidence.uri)
+                    SigningProfiles.assertStandalone(apk.info)
+                    require(apk.info.sharedUserId == null && SigningProfiles.matchesSource(apk, meta) &&
+                        apk.info == evidence.apk.info && apk.certificates == evidence.apk.certificates) {
+                        "The APK no longer verifies with the selected identity and signing history"
+                    }
+                    val visible = apk.info.packageName?.let(certificates::installed)
+                    require(visible == null || (visible.certificates?.matchesSource(meta) == true &&
+                        visible.sharedUserId == null && !visible.requiresSplits)) {
+                        "The installed app does not match this APK's signing history"
+                    }
+                    apk.info.packageName
+                }
+                is RotationEvidence.Manual -> {
+                    require(SigningMigration.matchesFingerprint(evidence.fingerprint, meta.fingerprintSha256)) {
+                        "Certificate mismatch"
+                    }
+                    null
+                }
             }
-            val floor = if (hybrid == null) SigningMigration.CLASSICAL_SDK else SigningMigration.HYBRID_SDK
-            require(android.os.Build.VERSION.SDK_INT >= floor) { "This device requires API $floor to switch keys" }
+            if (ownIdentity || packageName == myPackage) {
+                require(selfUpdateConfirmed && evidence is RotationEvidence.Installed && packageName == myPackage &&
+                    selfUpdate.installed().fingerprint == meta.fingerprintSha256) {
+                    "Self-update requires the current installed APK Signer certificate and separate backup confirmation"
+                }
+                val floor = if (hybrid == null && owner == null) SigningMigration.CLASSICAL_SDK else SigningMigration.HYBRID_SDK
+                require(android.os.Build.VERSION.SDK_INT >= floor) { "This device requires API $floor to switch keys" }
+            }
+            setOfNotNull(packageName)
         }
+
+        verifyEvidence()
         confirmSensitiveOperation("Rotate signing key", meta.fingerprintSha256)
-        val successor = vault.rotate(meta, algorithm, hybrid)
+        val packages = verifyEvidence()
+        val successor = if (owner == null) vault.rotate(meta, algorithm, hybrid, packages)
+            else vault.rotateToExisting(meta, owner, packages)
         refresh()
+        scanInstalled()
         onCreated(successor.id)
     }
 

@@ -30,6 +30,11 @@ class ApkSignerApplication : Application() {
         Bc.install()
         ApksigCertificates.install()
         container = AppContainer(this)
+        // A process death can interrupt cleanup of private APKs staged by the file pickers.
+        cacheDir.listFiles()?.filter {
+            (it.isFile && it.name.startsWith("certificate-") && it.extension == "apk") ||
+                (it.isDirectory && (it.name.startsWith("bulk-") || it.name.startsWith("signing-")))
+        }?.forEach { it.deleteRecursively() }
         // Finish any rekey that a previous run was interrupted mid-way through.
         runCatching { container.vault.repair() }
     }

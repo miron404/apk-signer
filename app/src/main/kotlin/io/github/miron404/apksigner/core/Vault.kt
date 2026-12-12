@@ -19,6 +19,8 @@ private data class SealedIdentity(
     val keystorePassword: String,
     val pkcs12: String,
     val migration: StoredMigration? = null,
+    val keyOwnerId: String? = null,
+    val packages: Set<String> = emptySet(),
 )
 
 @Serializable
@@ -174,7 +176,8 @@ class Vault(
     private fun decodeRecord(bytes: ByteArray, id: String): Record {
         require(bytes.size <= MAX_KEY_FILE) { "Vault record is too large" }
         val record = json.decodeFromString<Record>(bytes.decodeToString(throwOnInvalidSequence = true))
-        require(record.version == 1 && record.meta.id == id && record.meta.migration != null) {
+        require(record.version in 1..2 && record.meta.id == id && record.meta.migration != null &&
+            (record.version == 2 || (record.meta.keyOwnerId == null && record.meta.packages.isEmpty()))) {
             "Unsupported vault record"
         }
         return record
@@ -184,7 +187,8 @@ class Vault(
         if (meta?.migration == null) {
             file.writeBytesAtomically(envelope)
         } else {
-            val record = Record(1, meta, Base64.getEncoder().encodeToString(envelope))
+            val version = if (meta.keyOwnerId == null && meta.packages.isEmpty()) 1 else 2
+            val record = Record(version, meta, Base64.getEncoder().encodeToString(envelope))
             val encoded = json.encodeToString(record).toByteArray(Charsets.UTF_8)
             require(encoded.size <= MAX_KEY_FILE) { "Vault record is too large" }
             file.writeBytesAtomically(RECORD_MAGIC + encoded)
@@ -287,7 +291,7 @@ class Vault(
 
     /** Adds an identity that came from a backup archive, keeping its original key and certificate. */
     suspend fun restore(portable: PortableIdentity, overwrite: Boolean): Boolean = mutations.withLock {
-        val meta = portable.meta
+        var meta = portable.meta
         val key = keyFile(meta.id)
         if (key.exists()) {
             if (!overwrite) return@withLock false
@@ -295,9 +299,15 @@ class Vault(
             require(current.fingerprintSha256 == meta.fingerprintSha256) {
                 "Backup identity ID belongs to a different certificate"
             }
-            require(current.migration == null || current.migration == meta.migration) {
-                "Backup would replace existing signing history"
+            require((current.migration == null || current.migration == meta.migration) &&
+                current.keyOwnerId == meta.keyOwnerId) {
+                "Backup would replace existing signing history or key ownership"
             }
+            meta = meta.copy(packages = current.packages + meta.packages)
+        }
+        if (meta.keyOwnerId != null) requireDependencies(meta)
+        if (meta.packages.isNotEmpty()) require(list().hasFallbackFor(requireNotNull(meta.migration))) {
+            "Restore the classical root and fallback before this signing profile"
         }
         withContext(Dispatchers.Default) { validate(portable) }
         store(meta, portable.keystorePassword, portable.pkcs12, portable.migration)
@@ -309,12 +319,14 @@ class Vault(
         source: IdentityMeta,
         algorithm: KeyAlgorithm,
         hybrid: KeyAlgorithm? = null,
-    ): IdentityMeta = mutations.withLock { rotateLocked(source, algorithm, hybrid) }
+        packages: Set<String> = emptySet(),
+    ): IdentityMeta = mutations.withLock { rotateLocked(source, algorithm, hybrid, packages) }
 
     private suspend fun rotateLocked(
         source: IdentityMeta,
         algorithm: KeyAlgorithm,
         hybrid: KeyAlgorithm?,
+        packages: Set<String> = emptySet(),
     ): IdentityMeta {
         require(!algorithm.postQuantum && (hybrid == null || hybrid.postQuantum))
         require(source.migration?.postQuantum == null) { "Migration from a hybrid identity is unavailable" }
@@ -339,6 +351,7 @@ class Vault(
                 val profile = SigningMigration.describe(
                     SigningMigration.read(lineage), pqLineage?.let(SigningMigration::read),
                 )
+                require(list().hasFallbackFor(profile)) { "The classical root and fallback must be present in the vault" }
                 val password = KeyMaterial.randomKeystorePassword()
                 try {
                     val pkcs12 = KeyMaterial.writePkcs12(request.alias, next.keyPair.private, next.certificate, password)
@@ -347,7 +360,7 @@ class Vault(
                             KeyMaterial.writePkcs12(request.alias, it.keyPair.private, it.certificate, password)
                         }
                         MigrationMaterial(lineage, pqLineage, pqPkcs12).use { migration ->
-                            val meta = metaFor(label, request.alias, next.certificate).copy(migration = profile)
+                            val meta = metaFor(label, request.alias, next.certificate).copy(migration = profile, packages = packages)
                             store(meta, password, pkcs12, migration)
                             meta
                         }
@@ -358,6 +371,73 @@ class Vault(
                     password.wipe()
                 }
             }
+        }
+    }
+
+    /**
+     * Reuses the exact certificates and private keys from the owner record. Each additional
+     * profile stores two proofs and an authenticated reference under its own envelope.
+     */
+    suspend fun rotateToExisting(
+        source: IdentityMeta,
+        owner: IdentityMeta,
+        packages: Set<String> = emptySet(),
+    ): IdentityMeta = mutations.withLock {
+        require(source.migration?.postQuantum == null) { "Migration from a hybrid identity is unavailable" }
+        val target = readMeta(owner.id)
+        require(target == owner && target.keyOwnerId == null && target.migration?.postQuantum != null) {
+            "Select an existing hybrid key owner"
+        }
+        val current = readMeta(source.id)
+        require(current == source) { "Signing identity changed. Select it again." }
+        val candidates = list().filter { it.hybridOwnerId == target.id && it.migration?.extends(current) == true }
+        require(candidates.size <= 1) { "Choose the original profile with the matching signing history" }
+        candidates.singleOrNull()?.let { existing ->
+            if (existing.packages.containsAll(packages)) return@withLock existing
+            openLocked(existing).use { portable ->
+                val updated = existing.copy(packages = existing.packages + packages)
+                store(updated, portable.keystorePassword, portable.pkcs12, portable.migration)
+                return@withLock updated
+            }
+        }
+
+        openLocked(current).use { previous ->
+            openLocked(target).use { pair ->
+                withContext(Dispatchers.Default) {
+                    val old = KeyMaterial.readPkcs12(previous.pkcs12, previous.keystorePassword, current.alias)
+                    val classical = KeyMaterial.readPkcs12(pair.pkcs12, pair.keystorePassword, target.alias)
+                    val pq = KeyMaterial.readPkcs12(requireNotNull(pair.migration?.pqPkcs12),
+                        pair.keystorePassword, target.alias)
+                    val classicalLineage = SigningMigration.extend(old, classical, previous.migration?.lineage)
+                    val pqLineage = SigningMigration.extend(old, pq, previous.migration?.lineage)
+                    val profile = SigningMigration.describe(
+                        SigningMigration.read(classicalLineage), SigningMigration.read(pqLineage),
+                    )
+                    val meta = target.copy(
+                        id = UUID.randomUUID().toString(),
+                        label = "${current.label} → ${target.label}",
+                        migration = profile,
+                        keyOwnerId = target.id,
+                        packages = packages,
+                    )
+                    requireDependencies(meta)
+                    store(meta, CharArray(0), ByteArray(0), MigrationMaterial(classicalLineage, pqLineage))
+                    meta
+                }
+            }
+        }
+    }
+
+    private fun requireDependencies(meta: IdentityMeta) {
+        val ownerId = requireNotNull(meta.keyOwnerId)
+        require(keyFile(ownerId).isFile) { "The shared hybrid identity must be present first" }
+        val owner = readMeta(ownerId)
+        require(owner.id != meta.id && owner.keyOwnerId == null &&
+            owner.fingerprintSha256 == meta.fingerprintSha256 &&
+            owner.migration?.postQuantum?.fingerprint == meta.migration?.postQuantum?.fingerprint &&
+            owner.migration?.postQuantum != null) { "Shared hybrid keys are missing or do not match this profile" }
+        require(list().hasFallbackFor(requireNotNull(meta.migration))) {
+            "Import the classical root and fallback signing identities first"
         }
     }
 
@@ -394,6 +474,9 @@ class Vault(
         val current = readMeta(meta.id)
         val newLabel = label.trim().ifEmpty { current.label }
         val newAlias = alias.trim().ifEmpty { current.alias }
+        require(current.keyOwnerId == null || newAlias == current.alias) {
+            "Change the key alias on the shared hybrid identity"
+        }
         val updated = current.copy(label = newLabel, alias = newAlias)
         if (updated == current) return@withLock current
         if (newAlias == current.alias) {
@@ -447,6 +530,8 @@ class Vault(
                 keystorePassword = String(password),
                 pkcs12 = Base64.getEncoder().encodeToString(pkcs12),
                 migration = migration?.encode(),
+                keyOwnerId = meta.keyOwnerId,
+                packages = meta.packages,
             )
         ).toByteArray(Charsets.UTF_8)
         try {
@@ -460,9 +545,23 @@ class Vault(
         }
     }
 
-    suspend fun unlock(meta: IdentityMeta): UnlockedIdentity {
-        val portable = open(meta)
-        return UnlockedIdentity(portable.meta, portable.keystorePassword, portable.pkcs12, portable.migration)
+    suspend fun unlock(meta: IdentityMeta): UnlockedIdentity = mutations.withLock {
+        val profile = openLocked(meta)
+        if (profile.meta.keyOwnerId == null) {
+            return@withLock UnlockedIdentity(profile.meta, profile.keystorePassword, profile.pkcs12, profile.migration)
+        }
+        profile.use {
+            requireDependencies(profile.meta)
+            val owner = readMeta(requireNotNull(profile.meta.keyOwnerId))
+            openLocked(owner).use { pair ->
+                val migration = requireNotNull(profile.migration)
+                val material = MigrationMaterial(
+                    migration.lineage, migration.pqLineage, requireNotNull(pair.migration?.pqPkcs12).copyOf(),
+                )
+                UnlockedIdentity(profile.meta.copy(alias = owner.alias), pair.keystorePassword.copyOf(),
+                    pair.pkcs12.copyOf(), material)
+            }
+        }
     }
 
     suspend fun open(meta: IdentityMeta): PortableIdentity = mutations.withLock { openLocked(meta) }
@@ -471,12 +570,16 @@ class Vault(
         val wrapper = requireWrapper()
         val (blob, recordMeta) = withContext(Dispatchers.IO) { decodeKeyFile(keyFile(meta.id), meta.id) }
         val current = recordMeta ?: withContext(Dispatchers.IO) { readMeta(meta.id) }
-        require(current.fingerprintSha256 == meta.fingerprintSha256 && current.migration == meta.migration) {
+        require(current.fingerprintSha256 == meta.fingerprintSha256 && current.migration == meta.migration &&
+            current.keyOwnerId == meta.keyOwnerId && current.packages == meta.packages) {
             "Signing identity changed. Select it again."
         }
         val plaintext = Envelope.open(wrapper, meta.id.toByteArray(Charsets.UTF_8), blob)
         try {
             val sealed = json.decodeFromString<SealedIdentity>(String(plaintext, Charsets.UTF_8))
+            require(sealed.keyOwnerId == current.keyOwnerId && sealed.packages == current.packages) {
+                "Signing profile metadata does not match its authenticated record"
+            }
             val portable = PortableIdentity(
                 meta = current,
                 keystorePassword = sealed.keystorePassword.toCharArray(),
@@ -497,9 +600,16 @@ class Vault(
 
     private fun validate(portable: PortableIdentity, checkPossession: Boolean = true) {
         val meta = portable.meta
-        val key = KeyMaterial.readPkcs12(portable.pkcs12, portable.keystorePassword, meta.alias)
-        SigningMigration.assertCertificate(key.chain.first(), meta.fingerprintSha256)
-        if (checkPossession) KeyMaterial.requireMatchingKey(key.privateKey, key.chain.first())
+        val reference = meta.keyOwnerId != null
+        require(meta.packages.all { it.isNotBlank() && it.length <= 255 } &&
+            (meta.packages.isEmpty() || meta.migration != null))
+        if (reference) {
+            require(portable.pkcs12.isEmpty() && portable.keystorePassword.isEmpty() && meta.migration?.postQuantum != null)
+        } else {
+            val key = KeyMaterial.readPkcs12(portable.pkcs12, portable.keystorePassword, meta.alias)
+            SigningMigration.assertCertificate(key.chain.first(), meta.fingerprintSha256)
+            if (checkPossession) KeyMaterial.requireMatchingKey(key.privateKey, key.chain.first())
+        }
         val migration = portable.migration
         require((migration == null) == (meta.migration == null)) { "Signing history is missing" }
         if (migration != null) {
@@ -507,8 +617,8 @@ class Vault(
             val pq = migration.pqLineage?.let(SigningMigration::read)
             require(SigningMigration.describe(lineage, pq) == meta.migration)
             SigningMigration.assertCertificate(lineage.certificatesInLineage.last(), meta.fingerprintSha256)
-            require((pq == null) == (migration.pqPkcs12 == null)) { "Hybrid signer is missing" }
-            if (pq != null) {
+            require((pq != null && !reference) == (migration.pqPkcs12 != null)) { "Hybrid signer is missing" }
+            if (pq != null && !reference) {
                 val pqKey = KeyMaterial.readPkcs12(requireNotNull(migration.pqPkcs12), portable.keystorePassword, meta.alias)
                 SigningMigration.assertCertificate(
                     pqKey.chain.first(), KeyMaterial.fingerprintSha256(pq.certificatesInLineage.last()),
@@ -519,6 +629,21 @@ class Vault(
     }
 
     suspend fun delete(id: String) = mutations.withLock {
+        val records = withContext(Dispatchers.IO) {
+            root.listFiles { file -> file.name.endsWith(KEY_SUFFIX) }.orEmpty()
+                .map { readMeta(it.name.removeSuffix(KEY_SUFFIX)) }
+        }
+        val remaining = records.filterNot { it.id == id }
+        require(remaining.none { it.keyOwnerId == id }) {
+            "Delete the linked signing profiles before deleting their shared hybrid identity"
+        }
+        val old = records.firstOrNull { it.id == id }
+        require(old == null || remaining.none {
+            it.migration?.let { profile ->
+                old.fingerprintSha256 in setOf(profile.rootFingerprint, profile.fallbackFingerprint) &&
+                    !remaining.hasFallbackFor(profile)
+            } == true
+        }) { "A signing profile still needs this classical identity" }
         withContext(Dispatchers.IO) {
             val key = keyFile(id)
             if (key.exists() && !key.delete()) throw IOException("Could not delete key")

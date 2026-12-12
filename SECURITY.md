@@ -107,8 +107,8 @@ problem, and it is the reason StrongBox is preferred over the TEE.
 | Backup encryption | AES-256-GCM, header authenticated as associated data |
 | PKCS#12 export | PBES2 / AES-256-CBC, PBKDF2-HMAC-SHA256, 600,000 iterations, SHA-256 MAC |
 | PKCS#12 inside the vault | same, at 10,000 iterations — see below |
-| Signing keys | RSA 2048/3072/4096, ECDSA P-256/P-384, ML-DSA-65/87 in v3.2 |
-| Certificate signature | SHA-256/512 with RSA, SHA-256/384 with ECDSA, ML-DSA for PQ certificates |
+| Signing keys | RSA 2048/3072/4096, ECDSA P-256/P-384/P-521, DSA 2048, ML-DSA-65/87 in v3.2 |
+| Certificate signature | SHA-256/512 with RSA, SHA-256/384/512 with ECDSA, SHA-256 with DSA, ML-DSA for PQ certificates |
 
 The keystore held inside the vault uses a much lower PBKDF2 cost than an export does. Its password
 is 256 bits of CSPRNG output, so there is no guessing attack for a KDF to slow down, and the file is
@@ -137,7 +137,10 @@ content digest verification and the v3.2 stripping attributes.
 - The `AKS1` envelope and Argon2id parameters remain compatible with existing backups.
   The `AKR1` record commits the migrated identity's public metadata and sealed material
   together. Version 1 backups stay readable. Version 2 adds lineage and hybrid material.
-  Previous releases reject version 2 backups.
+  Version 3 stores profile references and package associations, and backs up each shared
+  pair once. The new fields are authenticated inside the vault envelope. Restore validates
+  references and commits dependencies first. Older app versions cannot restore archives
+  with newer payload versions.
 - Imports check file sizes, declared ZIP expansion, certificate/key correspondence and
   encoded lengths before committing material. The app processes ZIP entries in place
   and never extracts them as filesystem paths. Backing up a large vault requires enough
@@ -145,6 +148,26 @@ content digest verification and the v3.2 stripping attributes.
 - Authentication protects reading and sealing keys. A compromised process after
   authentication may access signing material in memory. StrongBox protects the AES
   master key. RSA, ECDSA and ML-DSA signing run in the app process.
+
+## Package visibility and shared-key trust
+
+The app declares QUERY_ALL_PACKAGES because package-name and intent queries cannot enumerate
+arbitrary installed apps by certificate, including packages without a launcher activity.
+PackageManager limits discovery to the calling Android profile and applicable visibility
+rules, including GrapheneOS profile isolation. Processing is local. Only explicitly
+associated package names are saved. SAF extraction and manual entry remain available for
+packages the app cannot see.
+
+Sharing a complete v3.2 pair can confer signature-level trust between packages. Predecessor
+capabilities cannot suppress trust derived from a matching current pair. Review permissions
+and signer-based APIs before grouping apps. Shared UID requires its own compatible lineage,
+and automatic migration excludes it. Use dedicated keys for apps whose signing authority
+must stay independent, especially APK Signer.
+
+The app writes verified APKs through SAF. Its private cache contains only APK inputs or
+outputs. Private keys stay inside authenticated vault operations. Test installed-data
+retention, trust changes and hardware key continuity with actual package updates. See the
+[shared identity guide](SHARED_HYBRID_IDENTITY.md).
 
 ## Reporting
 

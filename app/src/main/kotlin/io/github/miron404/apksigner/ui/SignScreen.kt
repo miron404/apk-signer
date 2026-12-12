@@ -79,15 +79,21 @@ fun SignScreen(vaultModel: VaultViewModel, signModel: SignViewModel, onBack: () 
             title = if (self) "Sign APK Signer's update?" else "Sign with a rotated identity?",
             body = if (self) {
                 "Keep a verified encrypted backup before proceeding. APK Signer checks the installed certificate, " +
-                    "version code, and the output's update lineage for this device. Install the result as an update."
+                    "version code, and the output's update lineage for this device. Install the result as an update." +
+                    if (selected.migration?.postQuantum != null) " A dedicated hybrid pair limits the impact of compromise." else ""
             } else {
-                "The APK will use the selected lineage. Check the original certificate and supported Android versions " +
-                    "before distributing the update."
+                if (state.evidence?.report?.unsigned == true) {
+                    "This APK is unsigned. A package name or saved profile does not prove where it came from. " +
+                        "Confirm the APK's provenance before using the selected signing history."
+                } else {
+                    "The APK will use the selected lineage. Check the original certificate and supported Android versions " +
+                        "before distributing the update."
+                }
             },
             confirmLabel = if (self) "Backed up · sign update" else "Sign update",
             onConfirm = {
                 confirmSigning = false
-                signModel.sign(selected, selfUpdateConfirmed = self)
+                signModel.sign(selected, selfUpdateConfirmed = self, migrationConfirmed = true)
             },
             onDismiss = { confirmSigning = false },
         )
@@ -177,7 +183,19 @@ fun SignScreen(vaultModel: VaultViewModel, signModel: SignViewModel, onBack: () 
                 }
             }
 
-            SectionCard("Identity") {
+            SectionCard("Signing profile") {
+                FilterChip(selected = state.automatic, enabled = !busy, onClick = { signModel.setAutomatic(!state.automatic) },
+                    label = { Text("Automatically select signing profile") })
+                if (state.automatic && state.apkInfo != null) {
+                    Text(when {
+                        state.evidence?.report?.unsigned == true ->
+                            "Unsigned APK. Saved package associations are not cryptographic evidence."
+                        state.evidence?.certificates == null -> "Unable to verify the APK certificate"
+                        state.candidateIds.isEmpty() -> "No matching signing profile. Turn off automatic selection to choose explicitly."
+                        state.candidateIds.size > 1 -> "Several profiles match. Select the signing history to use."
+                        else -> "Certificate verified · matching signing profile"
+                    })
+                }
                 if (vault.identities.isEmpty()) {
                     Text(
                         "Create a signing identity first.",
@@ -185,7 +203,7 @@ fun SignScreen(vaultModel: VaultViewModel, signModel: SignViewModel, onBack: () 
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                vault.identities.forEach { identity ->
+                vault.identities.filter { !state.automatic || it.id in state.candidateIds }.forEach { identity ->
                     Row(
                         Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -204,6 +222,10 @@ fun SignScreen(vaultModel: VaultViewModel, signModel: SignViewModel, onBack: () 
                                     .copy(fontFamily = FontFamily.Monospace),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            identity.migration?.let { profile ->
+                                Text("Source SHA-256 ${profile.fallbackFingerprint}", style = MaterialTheme.typography.labelSmall)
+                                profile.postQuantum?.let { Text(HYBRID_COMPATIBILITY, style = MaterialTheme.typography.bodySmall) }
+                            }
                         }
                     }
                 }

@@ -5,6 +5,11 @@
     <!-- Signing, verification and vault access work entirely offline. -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
+    <!-- Intent queries cannot discover arbitrary installed certificate matches, including headless apps. -->
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+
     <uses-feature
         android:name="android.hardware.strongbox_keystore"
         android:required="false" />

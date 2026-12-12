@@ -5,6 +5,8 @@ import com.android.apksig.ApkVerifier
 import com.android.apksig.KeyConfig
 import com.android.apksig.SigningCertificateLineage
 import com.android.apksig.apk.ApkUtils
+import com.android.apksig.internal.apk.AndroidBinXmlParser
+import java.nio.ByteBuffer
 import com.android.apksig.util.DataSources
 import java.io.File
 import java.io.RandomAccessFile
@@ -17,6 +19,8 @@ data class ApkInfo(
     val minSdkVersion: Int,
     val versionCode: Long,
     val debuggable: Boolean,
+    val requiresSplits: Boolean = false,
+    val sharedUserId: String? = null,
 )
 
 data class SignOptions(
@@ -54,6 +58,8 @@ data class VerificationReport(
     val v32: Boolean = false,
     val schemeSigners: List<SchemeSignerReport> = emptyList(),
     val lineage: SigningCertificateLineage? = null,
+    val hybridClassicalLineage: SigningCertificateLineage? = null,
+    val unsigned: Boolean = false,
 )
 
 object ApkSigningService {
@@ -91,6 +97,7 @@ object ApkSigningService {
         }
         val manifest = ApkUtils.getAndroidManifest(source)
         fun buffer() = manifest.duplicate()
+        val (requiresSplits, sharedUserId) = inspectManifestLayout(buffer())
         ApkInfo(
             packageName = requireNotNull(ApkUtils.getPackageNameFromBinaryAndroidManifest(buffer())) {
                 "APK manifest has no package name"
@@ -98,7 +105,39 @@ object ApkSigningService {
             minSdkVersion = ApkUtils.getMinSdkVersionFromBinaryAndroidManifest(buffer()).coerceAtLeast(1),
             versionCode = ApkUtils.getLongVersionCodeFromBinaryAndroidManifest(buffer()),
             debuggable = ApkUtils.getDebuggableFromBinaryAndroidManifest(buffer()),
+            requiresSplits = requiresSplits,
+            sharedUserId = sharedUserId,
         )
+    }
+
+    private fun inspectManifestLayout(manifest: ByteBuffer): Pair<Boolean, String?> {
+        val parser = AndroidBinXmlParser(manifest)
+        val android = "http://schemas.android.com/apk/res/android"
+        var requiresSplits = false
+        var sharedUserId: String? = null
+        while (parser.next() != AndroidBinXmlParser.EVENT_END_DOCUMENT) {
+            if (parser.eventType != AndroidBinXmlParser.EVENT_START_ELEMENT) continue
+            if (parser.name == "uses-split" && parser.depth == 2) requiresSplits = true
+            for (index in 0 until parser.attributeCount) {
+                val name = parser.getAttributeName(index)
+                val namespace = parser.getAttributeNamespace(index)
+                if (name !in setOf("split", "sharedUserId", "isSplitRequired", "requiredSplitTypes", "name")) continue
+                val value = parser.getAttributeStringValue(index)
+                if (parser.depth == 1 && parser.name == "manifest") {
+                    if (namespace.isEmpty() && name == "split" && value.isNotEmpty()) requiresSplits = true
+                    if (namespace == android && name == "sharedUserId") sharedUserId = value
+                }
+                if (parser.name == "manifest" || parser.name == "application") {
+                    if (namespace == android && (name == "isSplitRequired" || name == "requiredSplitTypes") &&
+                        value !in listOf("", "false", "0")
+                    ) requiresSplits = true
+                }
+                if (parser.depth == 3 && parser.name == "meta-data" && namespace == android &&
+                    name == "name" && value == "com.android.vending.splits.required"
+                ) requiresSplits = true
+            }
+        }
+        return requiresSplits to sharedUserId
     }
 
     /**
@@ -244,7 +283,35 @@ object ApkSigningService {
             v32 = result.isVerifiedUsingV32Scheme,
             schemeSigners = signerReports,
             lineage = hybridSigner?.signingCertificateLineage ?: result.signingCertificateLineage,
+            hybridClassicalLineage = result.v32SchemeSigner?.classicalSignerInfo?.signingCertificateLineage,
+            unsigned = !result.isVerified && v4Signature == null && result.allErrors.isNotEmpty() &&
+                result.allErrors.all {
+                    it.issue == ApkVerifier.Issue.JAR_SIG_NO_SIGNATURES ||
+                        it.issue == ApkVerifier.Issue.JAR_SIG_NO_MANIFEST
+                } && !hasSignatureContainer(apk),
         )
+    }
+
+    private fun hasSignatureContainer(apk: File): Boolean {
+        RandomAccessFile(apk, "r").use { file ->
+            val source = DataSources.asDataSource(file)
+            val sections = ApkUtils.findZipSections(source)
+            try {
+                ApkUtils.findApkSigningBlock(source, sections)
+                return true
+            } catch (_: com.android.apksig.apk.ApkSigningBlockNotFoundException) {
+                // v1 signatures are ZIP entries and have no APK Signing Block.
+            }
+        }
+        return ZipFile(apk).use { zip ->
+            zip.entries().asSequence().any {
+                val name = it.name.uppercase(java.util.Locale.ROOT)
+                name == "STAMP-CERT-SHA256" || name.startsWith("META-INF/") && name.substringAfter("META-INF/").let { entry ->
+                    '/' !in entry && (entry.startsWith("SIG-") ||
+                        listOf(".SF", ".RSA", ".DSA", ".EC").any(entry::endsWith))
+                }
+            }
+        }
     }
 
     private fun UnlockedIdentity.signer(

@@ -18,11 +18,12 @@ class SelfUpdate(private val context: Context) {
         require(!signing.hasMultipleSigners() && info.sharedUserId == null) {
             "Self-update rotation requires one current signer and no shared UID"
         }
-        val signer = signing.apkContentsSigners.single()
+        val signer = requireNotNull(ApplicationCertificates.readSigningInfo(info)?.singleCurrent)
+
         val application = requireNotNull(info.applicationInfo)
         require(application.splitSourceDirs.isNullOrEmpty()) { "Self-update requires a standalone installation" }
         return Installed(
-            sha256(signer.toByteArray()).toHex(":"),
+            signer,
             info.longVersionCode,
             application.minSdkVersion,
             application.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0,
@@ -30,6 +31,7 @@ class SelfUpdate(private val context: Context) {
     }
 
     fun checkCandidate(apk: File, info: ApkInfo, installed: Installed) {
+        require(!info.requiresSplits) { "Self-update requires a standalone APK" }
         require(info.versionCode > installed.versionCode) { "Self-update must increase the installed version code" }
         require(info.minSdkVersion <= Build.VERSION.SDK_INT) { "Self-update requires a newer Android version" }
         require(!info.debuggable || installed.debuggable) { "The installed release requires a non-debuggable update" }

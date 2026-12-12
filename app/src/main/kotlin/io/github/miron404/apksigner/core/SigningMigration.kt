@@ -26,7 +26,18 @@ data class MigrationProfile(
     val minimumSdk: Int get() = if (postQuantum == null) SigningMigration.CLASSICAL_SDK else SigningMigration.HYBRID_SDK
     val rootFingerprint: String get() = history.first().fingerprint
     val fallbackFingerprint: String get() = history[history.lastIndex - 1].fingerprint
+
+    fun extends(source: IdentityMeta): Boolean =
+        if (source.migration == null) history.size == 2 && rootFingerprint == source.fingerprintSha256
+        else source.migration.postQuantum == null && history.dropLast(1) == source.migration.history
 }
+
+internal fun List<IdentityMeta>.hasFallbackFor(profile: MigrationProfile): Boolean =
+    any { it.migration == null && it.fingerprintSha256 == profile.rootFingerprint } &&
+        (profile.postQuantum == null || profile.rootFingerprint == profile.fallbackFingerprint ||
+            any { it.fingerprintSha256 == profile.fallbackFingerprint &&
+                it.migration?.postQuantum == null && it.migration?.history == profile.history.dropLast(1) })
+
 
 class MigrationMaterial(
     val lineage: ByteArray,
@@ -91,8 +102,8 @@ object SigningMigration {
         pq: SigningCertificateLineage? = null,
     ): MigrationProfile {
         val history = classical.history()
-        require(history.all { it.algorithm == "RSA" || it.algorithm == "EC" }) {
-            "Classical lineage requires RSA or ECDSA certificates"
+        require(history.all { it.algorithm in setOf("RSA", "EC", "DSA") }) {
+            "Classical lineage requires RSA, ECDSA or DSA certificates"
         }
         val pqHistory = pq?.history()
         if (pqHistory != null) {

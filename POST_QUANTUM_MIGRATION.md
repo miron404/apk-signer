@@ -28,15 +28,19 @@ it checks both hybrid signatures and treats the ML-DSA certificate as the curren
    too. Open the current identity, choose **Import classical lineage**, and confirm the
    original certificate fingerprint. The lineage must end at the selected identity.
 2. Open **Key rotation / signing migration** and choose **Rotate signing key**. Confirm the
-   installed certificate's fingerprint and the backup. Select RSA 4096 or ECDSA for a
-   classical rotation. For hybrid, select **Hybrid Post-Quantum** and ML-DSA-65 or ML-DSA-87.
-   The app creates fresh keys for both hybrid roles and keeps the previous classical key for
-   legacy verification. Each hybrid key has its own lineage with the same ancestry.
+   installed match with **Select installed application**. If the package is not visible,
+   choose **Extract from APK** and **Choose APK**, or **Enter manually** using an independently
+   confirmed current fingerprint. Under **Create new successor**, choose a classical key
+   and optionally enable **Hybrid Post-Quantum** with ML-DSA-65 or ML-DSA-87. Choose
+   **Rotate to existing hybrid identity** to keep the exact keys and certificates of an
+   existing pair and create a separate profile. Confirm the backup and any shared trust
+   implications. The previous classical key remains available for compatibility.
 3. Export a new encrypted backup with the original and successor identities. Export the
    `.lineage` files for independent inspection. Use the vault backup to transfer a complete
    hybrid identity.
 4. Build a standalone APK with the same package name and a higher version code. On the
-   signing screen, select the successor identity. Leave v1 enabled for API 23 and earlier
+   **Sign an APK** screen, choose **Automatically select signing profile** or explicitly select
+   the successor profile. Leave v1 enabled for API 23 and earlier
    and v2 enabled for API 24–27 if the app supports those versions. Verify the signed output.
    V4 `.idsig` files are offered for classical signing. Use regular installation for hybrid APKs.
 5. Independently check the signer and proofs using the official SDK Build Tools 37
@@ -62,18 +66,31 @@ it checks both hybrid signatures and treats the ML-DSA certificate as the curren
    steps before working on the production installation.
 2. In the existing installation, export and independently verify the encrypted backup.
    Compare the installed certificate with the `selfupdate` identity's SHA-256 fingerprint.
-3. Open `selfupdate`, choose **Rotate signing key**, and confirm the backup. The app compares
-   the selected certificate with the installed package's current certificate. Classical
-   rotation takes effect on API 33+. Choose hybrid on API 37+ when the goal is to rotate the
-   current device to the ML-DSA identity.
-4. Export a new backup. Open a newer standalone APK Signer build and sign it with the successor.
-   Confirm the self-update prompt. The app checks the package, version code and output signer
+3. Open `selfupdate`, choose **Rotate signing key**, and check the APK Signer installation
+   under **Select installed application**. Use **Create new successor** and
+   **Hybrid Post-Quantum** for a dedicated pair on API 37+. Classical rotation takes effect on
+   API 33+. Check **I separately confirm APK Signer's signing migration** and **I have a
+   verified encrypted backup**, choose **Create successor**, and authenticate.
+   To opt into a pair used by other apps, choose **Rotate to existing hybrid identity**,
+   acknowledge the shared signing consequences, and use **Create signing profile**.
+   Both the other apps and APK Signer would be exposed to compromise of their common pair.
+   APK Signer is excluded from **Bulk signing migration**.
+4. Export a new backup. In **Sign an APK**, open a newer standalone APK Signer build,
+   select the successor profile, and choose **Sign**. Choose **Backed up · sign update**
+   and complete Android's authentication prompt. The app checks the package, version code and output signer
    against the installed version, including the lineage's installed-data capability.
 5. On the test device, install as an in-place update. Check that the app opens the same vault,
    asks for the expected system authentication and can sign with a pre-existing identity.
    Repeat on a physical Pixel with StrongBox before using this procedure for the production key.
    Keep the previous key and both encrypted backups. If Android rejects the update, retain the
    installed app and diagnose the mismatch before continuing.
+
+## Multiple applications
+
+Follow [Migrate several apps](SHARED_HYBRID_IDENTITY.md#migrate-several-apps) to reuse a
+pair across independent source histories. Review the package-specific status after each
+installation. Hybrid verification starts at API 37, and older platforms use the configured
+classical fallback.
 
 ## Limits and references
 

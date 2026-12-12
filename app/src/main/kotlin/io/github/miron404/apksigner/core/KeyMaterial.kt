@@ -404,7 +404,9 @@ object KeyMaterial {
     }
 
     fun fingerprintSha256(certificate: X509Certificate): String =
-        sha256(certificate.encoded).toHex(":")
+        fingerprintSha256(certificate.encoded)
+
+    fun fingerprintSha256(certificateDer: ByteArray): String = sha256(certificateDer).toHex(":")
 
     private fun X500NameBuilder.addIfPresent(oid: ASN1ObjectIdentifier, value: String) = apply {
         if (value.isNotBlank()) addRDN(oid, value)

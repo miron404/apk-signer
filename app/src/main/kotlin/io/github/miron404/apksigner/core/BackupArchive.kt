@@ -41,6 +41,7 @@ object BackupArchive {
     private const val KDF_ARGON2ID = 1
     private const val LEGACY_VERSION = 1
     private const val MIGRATION_VERSION = 2
+    private const val PROFILE_VERSION = 3
 
     private const val MEMORY_KIB = 64 * 1024
     private const val ITERATIONS = 4
@@ -54,7 +55,11 @@ object BackupArchive {
 
     fun create(identities: List<PortableIdentity>, passphrase: CharArray): ByteArray {
         val payload = BackupPayload(
-            version = if (identities.any { it.migration != null }) MIGRATION_VERSION else LEGACY_VERSION,
+            version = when {
+                identities.any { it.meta.keyOwnerId != null || it.meta.packages.isNotEmpty() } -> PROFILE_VERSION
+                identities.any { it.migration != null } -> MIGRATION_VERSION
+                else -> LEGACY_VERSION
+            },
             createdAt = System.currentTimeMillis(),
             identities = identities.map { identity ->
                 BackupEntry(
@@ -65,6 +70,7 @@ object BackupArchive {
                 )
             },
         )
+        checkReferences(payload)
         val plaintext = json.encodeToString(payload).toByteArray(Charsets.UTF_8)
 
         val salt = randomBytes(SALT_SIZE)
@@ -139,7 +145,7 @@ object BackupArchive {
 
         try {
             val payload = json.decodeFromString<BackupPayload>(String(plaintext, Charsets.UTF_8))
-            if (payload.version != LEGACY_VERSION && payload.version != MIGRATION_VERSION) {
+            if (payload.version !in LEGACY_VERSION..PROFILE_VERSION) {
                 throw BackupDecryptionException("Unsupported backup version ${payload.version}")
             }
             val restored = mutableListOf<PortableIdentity>()
@@ -147,9 +153,13 @@ object BackupArchive {
                 require(payload.identities.map { it.meta.id }.distinct().size == payload.identities.size) {
                     "Duplicate identity IDs in backup"
                 }
-                for (entry in payload.identities) {
+                checkReferences(payload)
+                val entries = if (payload.version == PROFILE_VERSION) payload.identities.sortedWith(
+                    compareBy({ it.meta.keyOwnerId != null }, { it.meta.migration?.history?.size ?: 0 }),
+                ) else payload.identities
+                for (entry in entries) {
                     require((entry.meta.migration == null) == (entry.migration == null))
-                    require(payload.version == MIGRATION_VERSION || entry.migration == null)
+                    require(payload.version >= MIGRATION_VERSION || entry.migration == null)
                     val pkcs12 = Base64.getDecoder().decode(entry.pkcs12)
                     try {
                         restored += PortableIdentity(
@@ -167,6 +177,27 @@ object BackupArchive {
             }
         } finally {
             plaintext.wipe()
+        }
+    }
+
+    private fun checkReferences(payload: BackupPayload) {
+        val metas = payload.identities.map { it.meta }
+        val byId = metas.associateBy { it.id }
+        for (entry in payload.identities) {
+            val meta = entry.meta
+            require(payload.version >= PROFILE_VERSION || (meta.keyOwnerId == null && meta.packages.isEmpty()))
+            if (meta.packages.isNotEmpty()) require(metas.hasFallbackFor(requireNotNull(meta.migration))) {
+                "Backup is missing a classical root or fallback"
+            }
+            val ownerId = meta.keyOwnerId ?: continue
+            val owner = byId[ownerId]
+            val profile = requireNotNull(meta.migration)
+            require(owner != null && owner.keyOwnerId == null &&
+                owner.fingerprintSha256 == meta.fingerprintSha256 && profile.postQuantum != null &&
+                owner.migration?.postQuantum?.fingerprint == profile.postQuantum.fingerprint &&
+                metas.hasFallbackFor(profile) && entry.pkcs12.isEmpty() &&
+                entry.keystorePassword.isEmpty() && entry.migration?.pqPkcs12 == null
+            ) { "Backup contains a signing profile without its shared keys or classical fallback" }
         }
     }
 

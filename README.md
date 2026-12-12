@@ -9,11 +9,17 @@ hybrid post-quantum signature scheme.
 ## What it does
 
 - **Multiple signing identities.** Modern Classical defaults to RSA 3072. Legacy / Compatibility
-  defaults to RSA 2048, and RSA 4096 and ECDSA P-256/P-384 are available. Hybrid Post-Quantum
+  defaults to RSA 2048, and RSA 4096, ECDSA P-256/P-384/P-521, and DSA 2048 are available. Hybrid Post-Quantum
   uses a classical baseline plus separate classical and ML-DSA-65 or ML-DSA-87 keys.
 - **Signing migration.** The identity detail screen shows certificate fingerprints and history,
   creates a successor with Android proof of rotation, and imports and exports classical
-  `.lineage` files. The original keys stay in the vault.
+  `.lineage` files. Select an installed app, extract a verified APK certificate, or enter its
+  fingerprint manually. The original keys stay in the vault.
+- **Shared hybrid identities and bulk signing migration.** Reuse both keys of an existing
+  hybrid pair with independent source histories. Review a batch, select standalone APKs,
+  and save verified outputs for manual installation. **Sign an APK** can resolve profiles
+  from a verified input or suggest one from an unsigned APK's package name.
+  See the [shared identity guide](SHARED_HYBRID_IDENTITY.md).
 - **Random keystore passwords, sealed in hardware.** Each keystore gets a 256-bit password from the
   system CSPRNG. It is never shown and never stored in the clear: it lives inside an AES-256-GCM
   envelope whose key is a StrongBox (Titan M2) key that cannot leave the secure element.
@@ -28,9 +34,13 @@ hybrid post-quantum signature scheme.
   with its password. The key and certificate are unchanged, so apps already published with it keep
   updating; only the protection around them is upgraded.
 - **Encrypted backup.** A single passphrase-protected archive (Argon2id + AES-256-GCM) moves every
-  identity to another device, including both hybrid keys and their lineages. Standalone
+  identity to another device, including both hybrid keys, independent profiles and app
+  associations. A shared pair is backed up once. Standalone
   classical keys can also be exported as PKCS#12 for use with `apksigner` or Gradle.
 - **Offline operation.** The app declares no `INTERNET` permission and uses no network services.
+  `QUERY_ALL_PACKAGES` supports certificate discovery across visible launchable and headless
+  packages in the current Android profile. Use **Extract from APK** or **Enter manually** when
+  PackageManager cannot see a package.
 
 ## Authentication model
 

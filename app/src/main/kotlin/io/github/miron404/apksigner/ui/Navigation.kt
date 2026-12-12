@@ -32,6 +32,7 @@ object Routes {
     const val DETAIL = "detail"
     const val SIGN = "sign"
     const val SETTINGS = "settings"
+    const val BULK = "bulk-signing-migration"
 }
 
 @Composable
@@ -55,6 +56,7 @@ fun AppNavHost(vaultModel: VaultViewModel) {
                 onCreate = { navController.navigate(Routes.CREATE) },
                 onOpen = { id -> navController.navigate("${Routes.DETAIL}/$id") },
                 onSign = { navController.navigate(Routes.SIGN) },
+                onBulk = { navController.navigate(Routes.BULK) },
                 onSettings = { navController.navigate(Routes.SETTINGS) },
             )
         }
@@ -75,6 +77,9 @@ fun AppNavHost(vaultModel: VaultViewModel) {
                 signModel = viewModel(),
                 onBack = { navController.popBackStack() },
             )
+        }
+        composable(Routes.BULK) {
+            BulkMigrationScreen(vaultModel, viewModel(), onBack = { navController.popBackStack() })
         }
         composable(Routes.SETTINGS) {
             SettingsScreen(model = vaultModel, onBack = { navController.popBackStack() })
