@@ -60,6 +60,9 @@ android {
             versionNameSuffix = "-debug"
         }
         release {
+            // Keep only ARM64 native libraries if a dependency introduces any.
+            // The current Kotlin/Java app has no native code, so its APK remains ABI-independent.
+            ndk { abiFilters.add("arm64-v8a") }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
