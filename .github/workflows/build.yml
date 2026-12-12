@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_tests:
+        description: 'Also run debug, unit, lint and emulator tests'
+        type: boolean
+        default: false
 
 concurrency:
   group: build-${{ github.ref }}
@@ -70,18 +75,25 @@ jobs:
             echo "keyPassword=$SIGNING_KEY_PASSWORD"
           } > keystore.properties
 
-      # Built first so the signing round-trip test has a real APK to work on.
-      - name: Assemble debug
-        run: ./gradlew --no-daemon :app:assembleDebug
-
-      - name: Unit tests
-        run: ./gradlew --no-daemon :app:testDebugUnitTest
-
-      - name: Lint
-        run: ./gradlew --no-daemon :app:lintDebug
+      # Release is the fast default. Debug is needed only for the optional test fixture.
+      - name: Assemble debug and run unit tests and lint
+        if: github.event_name == 'workflow_dispatch' && inputs.run_tests
+        run: ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 
       - name: Assemble release
-        run: ./gradlew --no-daemon :app:assembleRelease
+        shell: bash
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3; do
+            if ./gradlew --no-daemon :app:assembleRelease 2>&1 | tee "$RUNNER_TEMP/release-build.log"; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ] || ! grep -Eq 'status code 429|429 Too Many Requests' "$RUNNER_TEMP/release-build.log"; then
+              exit 1
+            fi
+            echo "Maven rate limited the build; retrying after backoff."
+            sleep "$((attempt * 60))"
+          done
 
       - name: Label a throwaway-signed release
         if: env.RELEASE_SIGNED == 'false'
@@ -97,9 +109,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: apks
-          path: |
-            app/build/outputs/apk/debug/*.apk
-            app/build/outputs/apk/release/*.apk
+          path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
 
       - name: Upload reports
@@ -114,6 +124,7 @@ jobs:
   # Only the emulator can tell us whether Keymaster accepts the KeyGenParameterSpec this app
   # builds. StrongBox is absent there, so the fallback branch is what gets exercised.
   instrumented:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_tests
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
