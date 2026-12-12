@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.miron404.apksigner.rotationpeer"
+    android:sharedUserId="io.github.miron404.apksigner.rotationtest.shared">
+    <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="34" />
+    <application android:hasCode="false" android:testOnly="true" />
+</manifest>

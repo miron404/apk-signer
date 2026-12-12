@@ -109,8 +109,9 @@ existing rotation history require a coordinated migration.
 
 Both proofs grant `PERMISSION` to the original certificate and the two hybrid signers so Android
 can validate the app's existing permissions during rotation and subsequent updates. Apps signed
-by the original certificate can retain signature-permission trust. Both proofs leave
-`SHARED_USER_ID` and rollback disabled. The dedicated keys are excluded
+by the original certificate can retain signature-permission trust. The two active hybrid signers
+retain `SHARED_USER_ID` so PackageManager can recognize the same pair on later updates. The
+original certificate receives no shared UID grant, and rollback stays disabled. The dedicated keys are excluded
 from shared-pair selection and Bulk signing migration. Android PackageManager makes the
 installation decision.
 

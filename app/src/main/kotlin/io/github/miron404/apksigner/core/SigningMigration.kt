@@ -55,32 +55,34 @@ object SigningMigration {
     const val MAX_LINEAGE_BYTES = 256 * 1024
     private const val MAX_GENERATIONS = 32
 
-    private fun capabilities(preservePermissions: Boolean = false) = SigningCertificateLineage.SignerCapabilities.Builder(0)
+    private fun capabilities(permissions: Boolean, sharedUid: Boolean = false) =
+        SigningCertificateLineage.SignerCapabilities.Builder(0)
         .setInstalledData(true)
         .setAuth(true)
-        .setPermission(preservePermissions)
+        .setPermission(permissions)
+        .setSharedUid(sharedUid)
         .build()
 
     fun extend(
         previous: LoadedKeyMaterial,
         successor: LoadedKeyMaterial,
         priorLineage: ByteArray?,
-        preservePermissions: Boolean = false,
+        sharedUidRotation: Boolean = false,
     ): ByteArray {
-        require(!preservePermissions || priorLineage == null) { "Permission preservation requires the original signer" }
+        require(!sharedUidRotation || priorLineage == null) { "Shared UID rotation requires the original signer" }
         KeyMaterial.requireMatchingKey(previous.privateKey, previous.chain.first())
         val parent = previous.lineageSigner()
         val child = successor.lineageSigner()
-        val capabilities = capabilities(preservePermissions)
+        val sourceCapabilities = capabilities(permissions = sharedUidRotation)
         val lineage = if (priorLineage == null) {
             // Android's hybrid capability check also checks the active classical certificate.
-            // Multiple permission declarations can compare the new pair within the same install.
+            // Both active signers keep the permission and UID capabilities needed for the same pair.
             SigningCertificateLineage.Builder(parent, child)
-                .setOriginalCapabilities(capabilities)
-                .setNewCapabilities(capabilities)
+                .setOriginalCapabilities(sourceCapabilities)
+                .setNewCapabilities(capabilities(permissions = sharedUidRotation, sharedUid = sharedUidRotation))
                 .build()
         } else {
-            read(priorLineage).spawnDescendant(parent, child, capabilities)
+            read(priorLineage).spawnDescendant(parent, child, sourceCapabilities)
         }
         return lineage.bytes
     }

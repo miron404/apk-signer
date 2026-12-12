@@ -27,6 +27,7 @@ build_fixtures() {
         zip -qj "$output/payload-$version.apk" "$output/dex/classes.dex"
         "$build_tools/zipalign" -f 4 "$output/payload-$version.apk" "$output/unsigned-$version.apk"
     done
+    "$build_tools/aapt2" link -I "$platform" --manifest "$fixture/PeerManifest.xml" +        --version-code 1 -o "$output/unsigned-peer.apk"
 }
 
 probe() {
@@ -76,6 +77,12 @@ verify_update() {
     [[ "$(check_state "$(probe "$work_user" --es profile_name Rotation-Follow-Up)" 4 true work-data "$terminal")" == "$work_uid" ]]
     adb shell pm list users | grep -q 'Rotation-Follow-Up'
     adb shell dpm list-owners | grep -q "$package"
+    if result="$(adb install --no-incremental --user 0 -t "$output/old-key-peer.apk" 2>&1)"; then
+        echo 'A package signed only by the original key unexpectedly joined the rotated UID' >&2
+        return 1
+    fi
+    echo "$result"
+    [[ "$result" == *"has no signatures that match those in shared user $package.shared"* ]]
     echo 'Hybrid update preserved the UID, app data and managed profile control.'
 }
 

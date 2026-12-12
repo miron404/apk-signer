@@ -351,13 +351,13 @@ class Vault(
                 val next = KeyMaterial.generate(request)
                 val lineage = SigningMigration.extend(
                     current, LoadedKeyMaterial(next.keyPair.private, listOf(next.certificate)),
-                    previous.migration?.lineage, preservePermissions = sharedUidScope != null,
+                    previous.migration?.lineage, sharedUidRotation = sharedUidScope != null,
                 )
                 val pq = hybrid?.let { KeyMaterial.generate(request.copy(algorithm = it)) }
                 val pqLineage = pq?.let {
                     SigningMigration.extend(
                         current, LoadedKeyMaterial(it.keyPair.private, listOf(it.certificate)),
-                        previous.migration?.lineage, preservePermissions = sharedUidScope != null,
+                        previous.migration?.lineage, sharedUidRotation = sharedUidScope != null,
                     )
                 }
                 val profile = SigningMigration.describe(

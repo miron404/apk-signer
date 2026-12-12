@@ -751,8 +751,10 @@ class VaultTest {
         val old = migration.history.first()
         assertTrue(old.installedData && old.permission)
         assertFalse(old.sharedUid || old.rollback)
-        assertTrue(migration.history.last().permission)
-        assertTrue(requireNotNull(migration.postQuantum).permission)
+        listOf(migration.history.last(), requireNotNull(migration.postQuantum)).forEach {
+            assertTrue(it.permission && it.sharedUid)
+            assertFalse(it.rollback)
+        }
         val reopened = Vault(root, keyStore, settings).also { it.repair() }
         assertEquals(profile, reopened.list(strict = true).single { it.id == profile.id })
         reopened.open(profile).use { portable -> assertEquals(scope, portable.meta.sharedUidScope) }
@@ -820,6 +822,8 @@ class VaultTest {
             val followUp = File(directory, "hybrid-follow-up.apk")
             SigningProfiles.sign(reopened, profile, nextUpdate, followUp, null, options)
             assertTrue(SigningProfiles.verifyOutput(followUp, null, profile, 37, migratedApp).v32)
+            SigningProfiles.sign(reopened, source, File(directory, "unsigned-peer.apk"), File(directory, "old-key-peer.apk"),
+                null, options)
             File(directory, "source.sha256").writeText(source.fingerprintSha256)
             File(directory, "terminal.sha256").writeText(requireNotNull(migration.postQuantum).fingerprint)
         }

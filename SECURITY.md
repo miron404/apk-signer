@@ -131,8 +131,9 @@ content digest verification and the v3.2 stripping attributes.
 - The dedicated Android 17 shared UID flow requires an installed, matching original signer
   and one visible package in the UID on the current profile. Both proofs preserve
   `PERMISSION` for the original certificate and both active hybrid signers. Existing clients
-  signed with the original certificate can retain signature permission trust. Rollback and
-  `SHARED_USER_ID` stay disabled.
+  signed with the original certificate can retain signature permission trust. Only the active
+  pair receives `SHARED_USER_ID`, so Android can recognize the same hybrid UID on later updates.
+  The original certificate receives no shared UID grant. Rollback stays disabled.
   The vault authenticates the package and UID scope in its existing envelope. Signing checks
   the APK and installed package against that scope. Backup export stops if an identity is unreadable.
 - v3.2 uses disjoint classical and ML-DSA key pairs with identical preceding signing

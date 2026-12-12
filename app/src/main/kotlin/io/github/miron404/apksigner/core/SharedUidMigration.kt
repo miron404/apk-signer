@@ -19,9 +19,13 @@ internal object SharedUidMigration {
         val profile = requireNotNull(identity.migration) { "Shared UID requires a signing lineage" }
         val pq = requireNotNull(profile.postQuantum) { "Shared UID requires a hybrid signer" }
         require(scope.isNotBlank() && scope.length <= 255 && identity.packages.size == 1 &&
-            identity.keyOwnerId == null && profile.history.size == 2 && (profile.history + pq).all {
-                it.installedData && it.permission && !it.sharedUid && !it.rollback
-            }) {
+            identity.keyOwnerId == null && profile.history.size == 2) {
+            "Invalid package scope for a shared UID signing profile"
+        }
+        val original = profile.history.first()
+        val active = listOf(profile.history.last(), pq)
+        require(original.installedData && original.permission && !original.sharedUid && !original.rollback &&
+            active.all { it.installedData && it.permission && it.sharedUid && !it.rollback }) {
             "Invalid package scope or capabilities for a shared UID signing profile"
         }
     }
