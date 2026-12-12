@@ -20,7 +20,7 @@ val keystoreProperties = Properties().apply {
 val hasReleaseSigning = keystoreProperties.getProperty("storeFile") != null
 val requestedVersionCode = providers.gradleProperty("apkSignerVersionCode").orNull?.let {
     requireNotNull(it.toIntOrNull()?.takeIf { code -> code > 0 }) { "apkSignerVersionCode must be a positive integer" }
-} ?: 1009
+} ?: 1010
 
 android {
     namespace = "io.github.miron404.apksigner"
@@ -36,7 +36,7 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        // No native code, no split APKs: one universal artifact keeps verification simple.
+        // Debug keeps all dependency ABIs so it also runs on x86_64 emulators.
         ndk { abiFilters.clear() }
     }
 
@@ -60,6 +60,7 @@ android {
             versionNameSuffix = "-debug"
         }
         release {
+            ndk { abiFilters.add("arm64-v8a") }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

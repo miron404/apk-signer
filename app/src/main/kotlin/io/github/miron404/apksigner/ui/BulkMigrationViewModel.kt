@@ -94,9 +94,9 @@ class BulkMigrationViewModel(application: Application) : AndroidViewModel(applic
         val ownCert = withContext(Dispatchers.IO) { certificates.installed(ownPackage)?.certificates?.singleCurrent }
         fun isSelfUpdate(meta: IdentityMeta) = SigningProfiles.isSelfUpdateIdentity(meta, identities, ownPackage, ownCert)
         fun checkTarget(owner: IdentityMeta) {
-            require(owner.hybridOwnerId == owner.id &&
+            require(owner.hybridOwnerId == owner.id && owner.sharedUidScope == null &&
                 identities.none { it.hybridOwnerId == owner.id && isSelfUpdate(it) }) {
-                "APK Signer's update identity is excluded from bulk migration"
+                "Dedicated update identities are excluded from bulk migration"
             }
         }
 
@@ -133,7 +133,8 @@ class BulkMigrationViewModel(application: Application) : AndroidViewModel(applic
                 val profile = reportFailure(eligible) {
                     if (target == null) {
                         val retry = vault.list().filter { candidate ->
-                            candidate.hybridOwnerId == candidate.id && candidate.migration?.extends(source) == true &&
+                            candidate.hybridOwnerId == candidate.id && candidate.sharedUidScope == null &&
+                                candidate.migration?.extends(source) == true &&
                                 candidate.packages.any { it in packages }
                         }
                         require(retry.size <= 1) { "Select the existing hybrid identity explicitly to resume this migration" }

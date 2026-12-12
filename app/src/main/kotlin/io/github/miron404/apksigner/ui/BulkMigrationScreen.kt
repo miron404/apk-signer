@@ -72,7 +72,7 @@ fun BulkMigrationScreen(vaultModel: VaultViewModel, model: BulkMigrationViewMode
         else sources.singleOrNull()?.let { BulkItem(app, it) }
     }
     val owners = vault.identities.filter { candidate ->
-        candidate.hybridOwnerId == candidate.id && vault.identities.none {
+        candidate.hybridOwnerId == candidate.id && candidate.sharedUidScope == null && vault.identities.none {
             it.hybridOwnerId == candidate.id && isSelfUpdate(it)
         }
     }
@@ -98,7 +98,7 @@ fun BulkMigrationScreen(vaultModel: VaultViewModel, model: BulkMigrationViewMode
                         Text(entry.app.packageName, style = MaterialTheme.typography.titleSmall)
                         LabeledValue("Source · ${entry.source.label}", entry.source.fingerprintSha256, monospace = true)
                         val profile = owner?.let { existing ->
-                            vault.identities.firstOrNull { it.hybridOwnerId == existing.id &&
+                            vault.identities.firstOrNull { it.hybridOwnerId == existing.id && it.sharedUidScope == null &&
                                 it.migration?.extends(entry.source) == true }
                         }
                         Text(if (profile == null) "Create a profile for this source history" else "Reuse ${profile.label}")

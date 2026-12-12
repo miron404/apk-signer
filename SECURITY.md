@@ -128,6 +128,12 @@ content digest verification and the v3.2 stripping attributes.
   signature permissions and rollback are disabled for predecessor certificates by default.
   Classical lineage imports preserve capabilities and reject chains that grant rollback or
   lack installed-data capability.
+- The dedicated Android 17 shared UID flow requires an installed, matching original signer
+  and one visible package in the UID on the current profile. Both proofs preserve
+  `PERMISSION` for the original certificate. Existing clients signed with that certificate
+  can retain signature permission trust. Rollback and `SHARED_USER_ID` stay disabled.
+  The vault authenticates the package and UID scope in its existing envelope. Signing checks
+  the APK and installed package against that scope. Backup export stops if an identity is unreadable.
 - v3.2 uses disjoint classical and ML-DSA key pairs with identical preceding signing
   histories. The SDK verifies both signatures and enforces the signed SDK range in the
   classical fallback blocks. Below API 37, the selected signature is classical.

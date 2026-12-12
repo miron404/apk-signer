@@ -51,6 +51,7 @@
 ```
 
 Use the SDK packages listed in the [build instructions](README.md#building). The debug APK is the
-unit test signing fixture. Keep unit tests, lint, and instrumentation in the regular CI pipeline.
+unit test signing fixture. CI publishes the arm64 release APK after the test gates pass.
+Keep unit tests, lint, instrumentation, and the shared UID installation check in regular CI.
 Record the tested commit, APK package and version code, and any tests that could not run. Exercise
 real API 37 installation when changing v3.2 update behavior before claiming device compatibility.

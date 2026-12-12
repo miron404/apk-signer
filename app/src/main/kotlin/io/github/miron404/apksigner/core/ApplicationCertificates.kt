@@ -34,6 +34,7 @@ data class InstalledApplication(
     val certificates: CertificateSnapshot?,
     val requiresSplits: Boolean,
     val sharedUserId: String?,
+    val visibleUidPackages: Set<String>? = null,
 )
 
 data class ApkCertificateEvidence(
@@ -45,7 +46,7 @@ data class ApkCertificateEvidence(
 )
 
 sealed interface RotationEvidence {
-    data class Installed(val application: InstalledApplication) : RotationEvidence
+    data class Installed(val application: InstalledApplication, val sharedUidConfirmed: Boolean = false) : RotationEvidence
     data class Archive(val uri: Uri, val apk: ApkCertificateEvidence) : RotationEvidence
     data class Manual(val fingerprint: String) : RotationEvidence
 }
@@ -106,6 +107,9 @@ class ApplicationCertificates(private val context: Context) {
             certificates = readSigningInfo(info),
             requiresSplits = !application?.splitSourceDirs.isNullOrEmpty(),
             sharedUserId = info.sharedUserId,
+            visibleUidPackages = application?.takeIf { info.sharedUserId != null }?.let {
+                manager.getPackagesForUid(it.uid)?.toSet()
+            },
         )
     }
 

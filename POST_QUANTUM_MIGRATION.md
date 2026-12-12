@@ -13,9 +13,9 @@ it checks both hybrid signatures and treats the ML-DSA certificate as the curren
 2. Export an encrypted vault backup in **Settings** and test restoring it in a separate test
    installation. Keep the backup and its passphrase separately.
 3. Check whether the app shares a UID or relies on signature-level permissions with other
-   packages. Generated lineages grant installed-data and auth capabilities. They disable
-   predecessor shared-UID, signature-permission and rollback capabilities. Apps that depend
-   on these relationships need coordinated migration and platform testing.
+   packages. The standard rotation grants installed-data and auth capabilities. Predecessor
+   shared-UID, signature-permission and rollback capabilities are disabled by default.
+   Apps that depend on these relationships need a separately reviewed migration and platform testing.
 4. Rehearse the update using a test package or profile, test signing keys and representative
    device versions. For more than one prior rotation, establish the currently installed
    signer for every supported device group. A `.lineage` file alone does not encode which
@@ -84,6 +84,34 @@ it checks both hybrid signatures and treats the ML-DSA certificate as the curren
    Repeat on a physical Pixel with StrongBox before using this procedure for the production key.
    Keep the previous key and both encrypted backups. If Android rejects the update, retain the
    installed app and diagnose the mismatch before continuing.
+
+## Shared UID apps
+
+Use the dedicated flow on Android 17 or later for a standalone app with one visible package
+using its UID and a current original classical certificate. The app scan covers the current
+Android profile. For a manager such as Island or Insular, review the UID in the personal and
+work profiles wherever the package is installed. Deployments with additional UID members or an
+existing rotation history require a coordinated migration.
+
+1. Rehearse on a test work profile. Verify an encrypted vault backup and a backup of the app
+   data before changing an active profile owner.
+2. Open the original identity, choose **Rotate signing key → Select installed application**, and
+   select the matching app. **Create new successor** uses a dedicated **Hybrid Post-Quantum** pair
+   for that package. Review the shared UID and confirm **I reviewed the shared UID and its
+   permission trust** and **I have a verified encrypted backup**. Choose **Create successor** and
+   authenticate. Export a fresh encrypted backup containing both generations.
+3. Open **Sign an APK**, select the dedicated profile or enable **Automatically select signing
+   profile**. Choose a trusted standalone APK with the same package name and shared UID and a
+   higher version code. Confirm the shared UID update and save the verified APK.
+4. Install the APK as an update. Check that the data remains present, that the app can still
+   manage the work profile, and that the signing profile shows **Migration completed** after
+   refreshing installed apps.
+
+Both proofs grant `PERMISSION` to the original certificate so Android can accept the app's
+existing permission declarations. Apps signed by that certificate can retain signature-permission
+trust. Both proofs leave `SHARED_USER_ID` and rollback disabled. The dedicated keys are excluded
+from shared-pair selection and Bulk signing migration. Android PackageManager makes the
+installation decision.
 
 ## Multiple applications
 

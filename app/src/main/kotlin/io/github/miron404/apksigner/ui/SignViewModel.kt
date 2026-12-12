@@ -16,6 +16,7 @@ import io.github.miron404.apksigner.core.ApkSigningService
 import io.github.miron404.apksigner.core.AuthCancelledException
 import io.github.miron404.apksigner.core.IdentityMeta
 import io.github.miron404.apksigner.core.SelfUpdate
+import io.github.miron404.apksigner.core.SharedUidMigration
 import io.github.miron404.apksigner.core.SignOptions
 import io.github.miron404.apksigner.core.SigningMigration
 import io.github.miron404.apksigner.core.SignatureSchemes
@@ -161,9 +162,22 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
         require(inputFile.isFile)
         SigningProfiles.assertStandalone(info)
         val current = _state.value
+        discardOutputs()
+        _state.update { it.copy(report = null, signedReady = false, idsigReady = false) }
         val profile = identity.migration
-        if (profile != null) {
-            require(info.sharedUserId == null) { "Shared UID requires separate review" }
+        val profileApp = info.packageName?.takeIf { profile != null }?.let { packageName ->
+            withContext(Dispatchers.IO) { certificates.installed(packageName) }
+        }
+        val sharedUidUpdate = profile != null &&
+            (identity.sharedUidScope != null || info.sharedUserId != null || profileApp?.sharedUserId != null)
+        val sharedUidApp = if (sharedUidUpdate) {
+            require(migrationConfirmed && !current.selfUpdate) { "Confirm the dedicated shared UID update" }
+            val app = requireNotNull(profileApp) { "Install and verify the source app in this Android profile first" }
+            val apk = requireNotNull(current.evidence) { "Cannot read the APK signature" }
+            SharedUidMigration.validateUpdate(apk, app, identity, container.vault.list(), Build.VERSION.SDK_INT)
+            app
+        } else null
+        if (profile != null && !sharedUidUpdate) {
             require(migrationConfirmed || selfUpdateConfirmed) { "Confirm the signing profile" }
             val evidence = current.evidence
             val choices = evidence?.let { SigningProfiles.candidates(it, container.vault.list()) }.orEmpty()
@@ -175,12 +189,11 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                     "The signed APK does not match this hybrid profile's source or terminal signing history"
                 }
             }
-            val app = info.packageName?.let { onDevice -> withContext(Dispatchers.IO) { certificates.installed(onDevice) } }
-            if (app != null) {
-                val status = SigningProfiles.status(app, identity, Build.VERSION.SDK_INT)
+            if (profileApp != null) {
+                val status = SigningProfiles.status(profileApp, identity, Build.VERSION.SDK_INT)
                 require(status in setOf(MigrationStatus.Completed, MigrationStatus.Hybrid, MigrationStatus.Classical,
                     MigrationStatus.ProfileCreated, MigrationStatus.UpdateRequired) &&
-                    app.sharedUserId == null && !app.requiresSplits) {
+                    !profileApp.requiresSplits) {
                     "The selected signing history does not match this installed application"
                 }
             }
@@ -207,18 +220,23 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                 it.fingerprint == installed.fingerprint && it.installedData
             }) { "The selected identity cannot update the installed signing certificate" }
         }
-        discardOutputs()
-        _state.update { it.copy(report = null, signedReady = false, idsigReady = false) }
-
         try {
             val idsig = idsigFile.takeIf { options.schemes.v4 }
             SigningProfiles.sign(container.vault, identity, inputFile, outputFile, idsig, options)
             val report = withContext(Dispatchers.Default) {
-                SigningProfiles.verifyOutput(outputFile, idsig, identity, Build.VERSION.SDK_INT).also {
+                SigningProfiles.verifyOutput(outputFile, idsig, identity, Build.VERSION.SDK_INT, sharedUidApp).also {
                     if (it.verified && installed != null) {
                         require(selfUpdate.installed() == installed) { "Installed APK Signer changed during signing" }
                         selfUpdate.verifyCandidate(outputFile, installed, expected)
                     }
+                }
+            }
+            if (sharedUidApp != null) {
+                val rechecked = withContext(Dispatchers.IO) { certificates.installed(sharedUidApp.packageName) }
+                require(rechecked != null && rechecked.versionCode == sharedUidApp.versionCode &&
+                    rechecked.certificates == sharedUidApp.certificates &&
+                    rechecked.sharedUserId == sharedUidApp.sharedUserId && SharedUidMigration.singleVisiblePackage(rechecked)) {
+                    "The installed app or shared UID changed during signing"
                 }
             }
             _state.update {

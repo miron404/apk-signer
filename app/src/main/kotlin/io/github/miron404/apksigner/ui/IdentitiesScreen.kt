@@ -90,7 +90,7 @@ fun IdentitiesScreen(
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    val shared = state.identities.filter { it.hybridOwnerId == it.id }
+                    val shared = state.identities.filter { it.hybridOwnerId == it.id && it.sharedUidScope == null }
                     val profiles = state.identities.filter { it.migration != null }
                     val classical = state.identities.filter { it.migration == null }
                     if (shared.isNotEmpty()) {

@@ -30,14 +30,19 @@ object SigningProfiles {
 
     fun candidates(evidence: ApkCertificateEvidence, identities: List<IdentityMeta>): List<IdentityMeta> {
         val packageName = evidence.info.packageName
-        if (evidence.info.requiresSplits || evidence.info.sharedUserId != null) return emptyList()
+        if (evidence.info.requiresSplits) return emptyList()
+        val scope = evidence.info.sharedUserId
+        val eligible = identities.filter {
+            if (scope == null) it.sharedUidScope == null
+            else SharedUidMigration.matchesPackage(it, packageName, scope)
+        }
         val certs = evidence.certificates
         if (certs == null) {
-            return if (evidence.report.unsigned) identities.filter { packageName in it.packages } else emptyList()
+            return if (evidence.report.unsigned) eligible.filter { packageName in it.packages } else emptyList()
         }
         if (certs.singleCurrent == null) return emptyList()
         val sources = sources(certs, identities).filter { matchesSource(evidence, it) }
-        return identities.filter { identity ->
+        return eligible.filter { identity ->
             val profile = identity.migration ?: return@filter false
             if (!identities.hasFallbackFor(profile)) return@filter false
             sources.any(profile::extends) || matchesProfile(evidence, identity)
@@ -64,6 +69,10 @@ object SigningProfiles {
     fun status(app: InstalledApplication, identity: IdentityMeta, sdk: Int): MigrationStatus? {
         val profile = identity.migration
         val known = app.packageName in identity.packages
+        if (identity.sharedUidScope != null &&
+            !SharedUidMigration.matchesPackage(identity, app.packageName, app.sharedUserId)) {
+            return MigrationStatus.Mismatch.takeIf { known }
+        }
         val certificates = app.certificates ?: return MigrationStatus.Unverified.takeIf { known }
         val history = certificates.history.ifEmpty { certificates.current }
         val current = certificates.singleCurrent
@@ -79,13 +88,16 @@ object SigningProfiles {
         val sourceHistory = profile?.history?.dropLast(1)?.map { it.fingerprint }
         if (sourceHistory != null && current == sourceHistory.last() && history == sourceHistory) {
             return when {
-                app.requiresSplits || app.sharedUserId != null -> MigrationStatus.Unsupported
+                app.requiresSplits || (app.sharedUserId != null &&
+                    (identity.sharedUidScope == null || !SharedUidMigration.singleVisiblePackage(app))) ->
+                    MigrationStatus.Unsupported
                 sdk < requireNotNull(profile).minimumSdk -> MigrationStatus.ProfileCreated
                 else -> MigrationStatus.UpdateRequired
             }
         }
         if (profile == null && certificates.matchesSource(identity)) {
-            return if (app.requiresSplits || app.sharedUserId != null) MigrationStatus.Unsupported
+            return if (app.requiresSplits || (app.sharedUserId != null && !SharedUidMigration.canRotate(app, identity, sdk)))
+                MigrationStatus.Unsupported
                 else MigrationStatus.Available
         }
         if (current != identity.fingerprintSha256 && identity.fingerprintSha256 in history) {
@@ -120,6 +132,13 @@ object SigningProfiles {
         options: SignOptions,
     ) {
         val profile = identity.migration
+        if (identity.sharedUidScope != null) {
+            val info = ApkSigningService.inspect(input)
+            assertStandalone(info)
+            require(SharedUidMigration.matchesPackage(identity, info.packageName, info.sharedUserId)) {
+                "This signing profile is reserved for its approved package and shared UID"
+            }
+        }
         val identities = vault.list()
         val rootMeta = profile?.let { migration ->
             identities.firstOrNull { it.fingerprintSha256 == migration.rootFingerprint && it.migration == null }

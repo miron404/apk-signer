@@ -21,6 +21,7 @@ private data class SealedIdentity(
     val migration: StoredMigration? = null,
     val keyOwnerId: String? = null,
     val packages: Set<String> = emptySet(),
+    val sharedUidScope: String? = null,
 )
 
 @Serializable
@@ -150,10 +151,15 @@ class Vault(
         strongBox
     }
 
-    fun list(): List<IdentityMeta> =
+    fun list(strict: Boolean = false): List<IdentityMeta> =
         root.listFiles { file -> file.name.endsWith(KEY_SUFFIX) }
             .orEmpty()
-            .mapNotNull { file -> runCatching { readMeta(file.name.removeSuffix(KEY_SUFFIX)) }.getOrNull() }
+            .mapNotNull { file ->
+                runCatching { readMeta(file.name.removeSuffix(KEY_SUFFIX)) }.getOrElse {
+                    if (strict) throw VaultLockedException("Vault has an unreadable identity. Backup cancelled.")
+                    null
+                }
+            }
             .sortedBy { it.label.lowercase() }
 
     private fun readMeta(id: String): IdentityMeta {
@@ -177,7 +183,8 @@ class Vault(
         require(bytes.size <= MAX_KEY_FILE) { "Vault record is too large" }
         val record = json.decodeFromString<Record>(bytes.decodeToString(throwOnInvalidSequence = true))
         require(record.version in 1..2 && record.meta.id == id && record.meta.migration != null &&
-            (record.version == 2 || (record.meta.keyOwnerId == null && record.meta.packages.isEmpty()))) {
+            (record.version == 2 || (record.meta.keyOwnerId == null && record.meta.packages.isEmpty() &&
+                record.meta.sharedUidScope == null))) {
             "Unsupported vault record"
         }
         return record
@@ -300,8 +307,8 @@ class Vault(
                 "Backup identity ID belongs to a different certificate"
             }
             require((current.migration == null || current.migration == meta.migration) &&
-                current.keyOwnerId == meta.keyOwnerId) {
-                "Backup would replace existing signing history or key ownership"
+                current.keyOwnerId == meta.keyOwnerId && current.sharedUidScope == meta.sharedUidScope) {
+                "Backup would replace existing signing history, key ownership or package scope"
             }
             meta = meta.copy(packages = current.packages + meta.packages)
         }
@@ -320,16 +327,21 @@ class Vault(
         algorithm: KeyAlgorithm,
         hybrid: KeyAlgorithm? = null,
         packages: Set<String> = emptySet(),
-    ): IdentityMeta = mutations.withLock { rotateLocked(source, algorithm, hybrid, packages) }
+        sharedUidScope: String? = null,
+    ): IdentityMeta = mutations.withLock { rotateLocked(source, algorithm, hybrid, packages, sharedUidScope) }
 
     private suspend fun rotateLocked(
         source: IdentityMeta,
         algorithm: KeyAlgorithm,
         hybrid: KeyAlgorithm?,
         packages: Set<String> = emptySet(),
+        sharedUidScope: String? = null,
     ): IdentityMeta {
         require(!algorithm.postQuantum && (hybrid == null || hybrid.postQuantum))
         require(source.migration?.postQuantum == null) { "Migration from a hybrid identity is unavailable" }
+        require(sharedUidScope == null || (source.migration == null && hybrid != null && packages.size == 1)) {
+            "Shared UID rotation requires a new hybrid pair for one package and its original signer"
+        }
         return openLocked(source).use { previous ->
             withContext(Dispatchers.Default) {
                 val current = KeyMaterial.readPkcs12(previous.pkcs12, previous.keystorePassword, previous.meta.alias)
@@ -339,13 +351,13 @@ class Vault(
                 val next = KeyMaterial.generate(request)
                 val lineage = SigningMigration.extend(
                     current, LoadedKeyMaterial(next.keyPair.private, listOf(next.certificate)),
-                    previous.migration?.lineage,
+                    previous.migration?.lineage, preservePermissions = sharedUidScope != null,
                 )
                 val pq = hybrid?.let { KeyMaterial.generate(request.copy(algorithm = it)) }
                 val pqLineage = pq?.let {
                     SigningMigration.extend(
                         current, LoadedKeyMaterial(it.keyPair.private, listOf(it.certificate)),
-                        previous.migration?.lineage,
+                        previous.migration?.lineage, preservePermissions = sharedUidScope != null,
                     )
                 }
                 val profile = SigningMigration.describe(
@@ -360,7 +372,9 @@ class Vault(
                             KeyMaterial.writePkcs12(request.alias, it.keyPair.private, it.certificate, password)
                         }
                         MigrationMaterial(lineage, pqLineage, pqPkcs12).use { migration ->
-                            val meta = metaFor(label, request.alias, next.certificate).copy(migration = profile, packages = packages)
+                            val meta = metaFor(label, request.alias, next.certificate).copy(
+                                migration = profile, packages = packages, sharedUidScope = sharedUidScope,
+                            )
                             store(meta, password, pkcs12, migration)
                             meta
                         }
@@ -385,7 +399,8 @@ class Vault(
     ): IdentityMeta = mutations.withLock {
         require(source.migration?.postQuantum == null) { "Migration from a hybrid identity is unavailable" }
         val target = readMeta(owner.id)
-        require(target == owner && target.keyOwnerId == null && target.migration?.postQuantum != null) {
+        require(target == owner && target.keyOwnerId == null && target.migration?.postQuantum != null &&
+            target.sharedUidScope == null) {
             "Select an existing hybrid key owner"
         }
         val current = readMeta(source.id)
@@ -432,7 +447,7 @@ class Vault(
         val ownerId = requireNotNull(meta.keyOwnerId)
         require(keyFile(ownerId).isFile) { "The shared hybrid identity must be present first" }
         val owner = readMeta(ownerId)
-        require(owner.id != meta.id && owner.keyOwnerId == null &&
+        require(owner.id != meta.id && owner.keyOwnerId == null && owner.sharedUidScope == null &&
             owner.fingerprintSha256 == meta.fingerprintSha256 &&
             owner.migration?.postQuantum?.fingerprint == meta.migration?.postQuantum?.fingerprint &&
             owner.migration?.postQuantum != null) { "Shared hybrid keys are missing or do not match this profile" }
@@ -523,6 +538,7 @@ class Vault(
         migration: MigrationMaterial? = null,
     ) {
         require((meta.migration == null) == (migration == null))
+        SharedUidMigration.validateProfile(meta)
         val file = keyFile(meta.id)
         val wrapper = requireWrapper()
         val payload = json.encodeToString(
@@ -532,6 +548,7 @@ class Vault(
                 migration = migration?.encode(),
                 keyOwnerId = meta.keyOwnerId,
                 packages = meta.packages,
+                sharedUidScope = meta.sharedUidScope,
             )
         ).toByteArray(Charsets.UTF_8)
         try {
@@ -571,13 +588,15 @@ class Vault(
         val (blob, recordMeta) = withContext(Dispatchers.IO) { decodeKeyFile(keyFile(meta.id), meta.id) }
         val current = recordMeta ?: withContext(Dispatchers.IO) { readMeta(meta.id) }
         require(current.fingerprintSha256 == meta.fingerprintSha256 && current.migration == meta.migration &&
-            current.keyOwnerId == meta.keyOwnerId && current.packages == meta.packages) {
+            current.keyOwnerId == meta.keyOwnerId && current.packages == meta.packages &&
+            current.sharedUidScope == meta.sharedUidScope) {
             "Signing identity changed. Select it again."
         }
         val plaintext = Envelope.open(wrapper, meta.id.toByteArray(Charsets.UTF_8), blob)
         try {
             val sealed = json.decodeFromString<SealedIdentity>(String(plaintext, Charsets.UTF_8))
-            require(sealed.keyOwnerId == current.keyOwnerId && sealed.packages == current.packages) {
+            require(sealed.keyOwnerId == current.keyOwnerId && sealed.packages == current.packages &&
+                sealed.sharedUidScope == current.sharedUidScope) {
                 "Signing profile metadata does not match its authenticated record"
             }
             val portable = PortableIdentity(
@@ -603,6 +622,7 @@ class Vault(
         val reference = meta.keyOwnerId != null
         require(meta.packages.all { it.isNotBlank() && it.length <= 255 } &&
             (meta.packages.isEmpty() || meta.migration != null))
+        SharedUidMigration.validateProfile(meta)
         if (reference) {
             require(portable.pkcs12.isEmpty() && portable.keystorePassword.isEmpty() && meta.migration?.postQuantum != null)
         } else {

@@ -15,7 +15,8 @@ The shared current pair can make apps eligible for each other's signature-level 
 even when predecessors lack that capability. Review signature permissions, explicit signer
 comparisons and interactions with other packages. Shared UID checks also compare histories
 and can reject divergent lineages. APK Signer excludes shared UID and split installations
-from automatic migration. Use dedicated pairs where apps require separate trust boundaries.
+from bulk migration. Android 17 supports a separately reviewed [dedicated shared UID profile](POST_QUANTUM_MIGRATION.md#shared-uid-apps).
+Use dedicated pairs where apps require separate trust boundaries.
 On legacy Android, the classical fallback still determines applicable trust.
 [Android 17 permission policy](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-security-17.0.0_r4/services/permission/java/com/android/server/permission/access/permission/AppIdPermissionPolicy.kt)
 [AOSP v3](https://source.android.com/docs/security/features/apksigning/v3)
@@ -30,7 +31,7 @@ On legacy Android, the classical fallback still determines applicable trust.
   hybrid identities can act as owners directly.
 - Each profile has identical predecessor certificates and capabilities in both proofs.
   Its root and fallback resolve independently of the shared pair. The signing service
-  validates the exact terminal certificates and both proofs. Newly generated transitions
+  validates the exact terminal certificates and both proofs. Standard transitions
   grant installed data and auth and keep predecessor signature permissions, shared UID
   and rollback disabled.
 - The AKR1 record version 2 authenticates new package associations and owner references

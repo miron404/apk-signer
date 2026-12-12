@@ -76,11 +76,19 @@ fun SignScreen(vaultModel: VaultViewModel, signModel: SignViewModel, onBack: () 
     if (confirmSigning && selected != null) {
         val self = state.selfUpdate
         ConfirmDialog(
-            title = if (self) "Sign APK Signer's update?" else "Sign with a rotated identity?",
+            title = when {
+                self -> "Sign APK Signer's update?"
+                selected.sharedUidScope != null -> "Sign a shared UID update?"
+                else -> "Sign with a rotated identity?"
+            },
             body = if (self) {
                 "Keep a verified encrypted backup before proceeding. APK Signer checks the installed certificate, " +
                     "version code, and the output's update lineage for this device. Install the result as an update." +
                     if (selected.migration?.postQuantum != null) " A dedicated hybrid pair limits the impact of compromise." else ""
+            } else if (selected.sharedUidScope != null) {
+                "The update targets ${selected.packages.singleOrNull()} and keeps signature-permission trust " +
+                    "for its original certificate. Confirm the APK's provenance and keep verified backups of the " +
+                    "vault and app data. Install the result as an update and check that management still works."
             } else {
                 if (state.evidence?.report?.unsigned == true) {
                     "This APK is unsigned. A package name or saved profile does not prove where it came from. " +

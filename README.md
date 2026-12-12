@@ -20,6 +20,9 @@ hybrid post-quantum signature scheme.
   and save verified outputs for manual installation. **Sign an APK** can resolve profiles
   from a verified input or suggest one from an unsigned APK's package name.
   See the [shared identity guide](SHARED_HYBRID_IDENTITY.md).
+- **Dedicated shared UID migration.** On Android 17+, rotate an app such as Island to a
+  dedicated hybrid pair after reviewing the UID and the original certificate's permission trust.
+  See [Shared UID apps](POST_QUANTUM_MIGRATION.md#shared-uid-apps).
 - **Random keystore passwords, sealed in hardware.** Each keystore gets a 256-bit password from the
   system CSPRNG. It is never shown and never stored in the clear: it lives inside an AES-256-GCM
   envelope whose key is a StrongBox (Titan M2) key that cannot leave the secure element.
@@ -102,7 +105,8 @@ shared UID before rollout. See the [migration guide](POST_QUANTUM_MIGRATION.md).
 ## Building
 
 Start from the current GitHub `main` and follow [AGENTS.md](AGENTS.md) for branch, vault compatibility,
-and release checks. GitHub Actions runs the build and uploads the debug and release APKs.
+and release checks. GitHub Actions uploads the arm64-v8a release APK after the checks pass.
+Debug builds supply test fixtures and remain available locally for all dependency ABIs.
 
 Use JDK 17 or 21 and install these Android SDK packages. The build verifies the SHA-256 of
 the official Build Tools 37 `apksigner.jar` and packages only the `com.android.apksig` classes.

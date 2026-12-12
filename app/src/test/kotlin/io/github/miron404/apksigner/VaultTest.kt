@@ -3,6 +3,8 @@ package io.github.miron404.apksigner
 import io.github.miron404.apksigner.core.Aead
 import com.android.apksig.ApkSigner
 import com.android.apksig.KeyConfig
+import io.github.miron404.apksigner.core.ApkCertificateEvidence
+import io.github.miron404.apksigner.core.ApkInfo
 import io.github.miron404.apksigner.core.ApkSigningService
 import io.github.miron404.apksigner.core.ApplicationCertificates
 import io.github.miron404.apksigner.core.CertificateSnapshot
@@ -24,6 +26,7 @@ import io.github.miron404.apksigner.core.NewIdentityRequest
 import io.github.miron404.apksigner.core.SignOptions
 import io.github.miron404.apksigner.core.SignatureSchemes
 import io.github.miron404.apksigner.core.SigningMigration
+import io.github.miron404.apksigner.core.SharedUidMigration
 import io.github.miron404.apksigner.core.UNKNOWN
 import io.github.miron404.apksigner.core.Vault
 import io.github.miron404.apksigner.core.VerificationReport
@@ -728,6 +731,103 @@ class VaultTest {
         assertTrue(SigningProfiles.candidates(
             evidence.copy(report = evidence.report.copy(unsigned = false)), vault.list(),
         ).isEmpty())
+    }
+
+    @Test
+    fun `shared UID update retains permissions and stays bound to its package`() = runTest {
+        vault.ensureMasterKey()
+        val source = vault.create(request("profile-manager").copy(algorithm = KeyAlgorithm.RSA_2048))
+        val packageName = "io.github.miron404.apksigner.rotationtest"
+        val scope = "$packageName.shared"
+        val snapshot = CertificateSnapshot(listOf(source.fingerprintSha256), emptyList())
+        val app = InstalledApplication(packageName, "Test profile owner", null, "1", 1,
+            snapshot, false, scope, setOf(packageName))
+        assertTrue(SharedUidMigration.canRotate(app, source, 37))
+        assertFalse(SharedUidMigration.canRotate(app, source, 36))
+        assertFalse(SharedUidMigration.canRotate(app.copy(visibleUidPackages = null), source, 37))
+        assertFalse(SharedUidMigration.canRotate(app.copy(visibleUidPackages = setOf(packageName, "test.peer")), source, 37))
+        val profile = vault.rotate(source, KeyAlgorithm.RSA_4096, KeyAlgorithm.ML_DSA_87, setOf(packageName), scope)
+        val migration = requireNotNull(profile.migration)
+        val old = migration.history.first()
+        assertTrue(old.installedData && old.permission)
+        assertFalse(old.sharedUid || old.rollback)
+        assertFalse(migration.history.last().permission)
+        assertFalse(requireNotNull(migration.postQuantum).permission)
+        val reopened = Vault(root, keyStore, settings).also { it.repair() }
+        assertEquals(profile, reopened.list(strict = true).single { it.id == profile.id })
+        reopened.open(profile).use { portable -> assertEquals(scope, portable.meta.sharedUidScope) }
+        val backupPassphrase = "shared-uid-fixture-passphrase".toCharArray()
+        val archive = reopened.open(source).use { rootEntry ->
+            reopened.open(profile).use { entry -> BackupArchive.create(listOf(rootEntry, entry), backupPassphrase) }
+        }
+        val restored = Vault(temporaryFolder.newFolder("sharedUidRestore"), FakeKeyStore(), FakeSettings())
+        restored.ensureMasterKey()
+        BackupArchive.open(archive, backupPassphrase).forEach { entry ->
+            entry.use { assertTrue(restored.restore(it, false)) }
+        }
+        assertEquals(setOf(source, profile), restored.list(strict = true).toSet())
+        restored.open(profile).use { assertEquals(scope, it.meta.sharedUidScope) }
+        val unsigned = ApkCertificateEvidence(
+            ApkInfo(packageName, 33, 2, false, sharedUserId = scope), null, null,
+            VerificationReport(false, false, false, false, false, emptyList(), emptyList(), emptyList(), unsigned = true),
+        )
+        val identities = reopened.list()
+        SharedUidMigration.validateUpdate(unsigned, app, profile, identities, 37)
+        for (invalid in listOf(
+            unsigned.copy(info = unsigned.info.copy(versionCode = 1)),
+            unsigned.copy(info = unsigned.info.copy(sharedUserId = "test.other.uid")),
+            unsigned.copy(info = unsigned.info.copy(packageName = "test.other")),
+            unsigned.copy(info = unsigned.info.copy(requiresSplits = true)),
+            unsigned.copy(report = unsigned.report.copy(unsigned = false)),
+        )) {
+            assertThrows(IllegalArgumentException::class.java) {
+                SharedUidMigration.validateUpdate(invalid, app, profile, identities, 37)
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            SharedUidMigration.validateUpdate(unsigned, app.copy(certificates = snapshot.copy(current = listOf("other"))),
+                profile, identities, 37)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            kotlinx.coroutines.runBlocking { reopened.rotateToExisting(source, profile, setOf("test.other")) }
+        }
+
+        // The API 37 emulator job supplies standalone manifests and exercises these exact outputs.
+        System.getenv("APK_SIGNER_SHARED_UID_TEST_DIR")?.let { path ->
+            val directory = File(path)
+            val options = SignOptions(SignatureSchemes(v1 = false, v2 = true, v3 = true, v4 = false))
+            val baseline = File(directory, "baseline.apk")
+            SigningProfiles.sign(reopened, source, File(directory, "unsigned-1.apk"), baseline, null, options)
+            val negative = reopened.rotate(source, KeyAlgorithm.RSA_4096, KeyAlgorithm.ML_DSA_87)
+            val negativeOutput = File(directory, "without-permission.apk")
+            SigningProfiles.sign(reopened, negative, File(directory, "unsigned-2.apk"), negativeOutput, null, options)
+            assertTrue(SigningProfiles.verifyOutput(negativeOutput, null, negative, 37, app).v32)
+
+            val update = File(directory, "unsigned-3.apk")
+            val evidence = ApplicationCertificates.inspect(update, 37)
+            SharedUidMigration.validateUpdate(evidence, app, profile, reopened.list(), 37)
+            val output = File(directory, "with-permission.apk")
+            SigningProfiles.sign(reopened, profile, update, output, null, options)
+            assertTrue(SigningProfiles.verifyOutput(output, null, profile, 37, app).v32)
+            val signed = ApplicationCertificates.inspect(output, 37)
+            assertTrue(SigningProfiles.matchesProfile(signed, profile))
+            assertEquals(listOf(profile.id), SigningProfiles.candidates(signed, reopened.list()).map { it.id })
+            assertTrue(SigningProfiles.matchesSource(ApplicationCertificates.inspect(baseline, 37), source))
+            File(directory, "source.sha256").writeText(source.fingerprintSha256)
+            File(directory, "terminal.sha256").writeText(requireNotNull(migration.postQuantum).fingerprint)
+        }
+    }
+
+    @Test
+    fun `backup enumeration refuses to omit unreadable records`() = runTest {
+        vault.ensureMasterKey()
+        val source = vault.create(request("readable"))
+        val newFormat = File(root, "${java.util.UUID.randomUUID()}.key")
+        val contents = "AKR1{\"version\":99}".toByteArray()
+        newFormat.writeBytes(contents)
+        assertEquals(listOf(source), vault.list())
+        assertThrows(io.github.miron404.apksigner.core.VaultLockedException::class.java) { vault.list(strict = true) }
+        assertArrayEquals(contents, newFormat.readBytes())
     }
 
     @Test

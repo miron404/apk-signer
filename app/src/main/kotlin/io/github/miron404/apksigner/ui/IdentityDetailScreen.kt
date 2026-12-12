@@ -48,6 +48,7 @@ import android.net.Uri
 import io.github.miron404.apksigner.core.ApkCertificateEvidence
 import io.github.miron404.apksigner.core.IdentityMeta
 import io.github.miron404.apksigner.core.RotationEvidence
+import io.github.miron404.apksigner.core.SharedUidMigration
 import io.github.miron404.apksigner.core.SigningProfiles
 import kotlinx.coroutines.CancellationException
 import io.github.miron404.apksigner.core.KeyAlgorithm
@@ -217,7 +218,8 @@ fun IdentityDetailScreen(
             }
 
             if (hybrid != null && identity.keyOwnerId == null) {
-                SectionCard("Shared hybrid identity") {
+                SectionCard(if (identity.sharedUidScope == null) "Shared hybrid identity" else "Dedicated shared UID profile") {
+                    identity.sharedUidScope?.let { KeyValueRow("Shared UID", it) }
                     SharedIdentitySummary(identity, state.identities, state.installedApps.orEmpty(), showProfiles = true)
                 }
             }
@@ -343,6 +345,7 @@ private fun RotationDialog(
     var ownerId by remember { mutableStateOf<String?>(null) }
     var backedUp by remember { mutableStateOf(false) }
     var shared by remember { mutableStateOf(false) }
+    var approvedSharedUidApp by remember { mutableStateOf<String?>(null) }
     var selfConfirmed by remember { mutableStateOf(false) }
     var mode by remember { mutableStateOf("Select installed application") }
     var fingerprint by remember { mutableStateOf("") }
@@ -354,7 +357,7 @@ private fun RotationDialog(
     var apkError by remember { mutableStateOf<String?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> apkUri = uri }
     val owners = state.identities.filter { candidate ->
-        candidate.hybridOwnerId == candidate.id && (selfUpdate || state.identities.none {
+        candidate.hybridOwnerId == candidate.id && candidate.sharedUidScope == null && (selfUpdate || state.identities.none {
             it.hybridOwnerId == candidate.id &&
                 SigningProfiles.isSelfUpdateIdentity(it, state.identities, ownPackage, state.installedFingerprint)
         })
@@ -368,8 +371,10 @@ private fun RotationDialog(
     val selectable = if (showAllApps && !selfUpdate) state.installedApps.orEmpty().filter {
         it.packageName != ownPackage
     } else apps
-    val matches = apps.filter { it.certificates?.matchesSource(identity) == true &&
-        !it.requiresSplits && it.sharedUserId == null }
+    val matches = apps.filter { app ->
+        app.certificates?.matchesSource(identity) == true && !app.requiresSplits &&
+            (app.sharedUserId == null || (!selfUpdate && SharedUidMigration.canRotate(app, identity, Build.VERSION.SDK_INT)))
+    }
     LaunchedEffect(matches) {
         if (selectedPackage == null) selectedPackage = matches.singleOrNull()?.packageName
     }
@@ -389,9 +394,14 @@ private fun RotationDialog(
         }
     }
     val app = selectable.firstOrNull { it.packageName == selectedPackage }
+    val sharedUidApp = app?.takeIf { mode == "Select installed application" && it.sharedUserId != null && it in matches }
+    val reuse = existing && sharedUidApp == null
+    val hybridMode = hybrid || sharedUidApp != null
     val apk = archive
     val proof = when (mode) {
-        "Select installed application" -> matches.firstOrNull { it.packageName == selectedPackage }?.let { RotationEvidence.Installed(it) }
+        "Select installed application" -> matches.firstOrNull { it.packageName == selectedPackage }
+            ?.takeIf { it.sharedUserId == null || approvedSharedUidApp == it.packageName }
+            ?.let { RotationEvidence.Installed(it, sharedUidConfirmed = it.sharedUserId != null) }
         "Extract from APK" -> if (apk != null && SigningProfiles.matchesSource(apk, identity) &&
             !apk.info.requiresSplits && apk.info.sharedUserId == null
         ) RotationEvidence.Archive(requireNotNull(apkUri), apk) else null
@@ -420,8 +430,10 @@ private fun RotationDialog(
                             items(selectable, key = { it.packageName }) { candidate ->
                                 Row {
                                     RadioButton(selected = candidate.packageName == selectedPackage,
-                                        onClick = { selectedPackage = candidate.packageName })
+                                        onClick = { selectedPackage = candidate.packageName; approvedSharedUidApp = null })
                                     ApplicationDetails(candidate, when {
+                                        candidate in matches && candidate.sharedUserId != null ->
+                                            "Certificate matches identity · shared UID review"
                                         candidate in matches -> "Certificate matches identity"
                                         candidate.certificates?.singleCurrent == null -> "Unable to verify a single current signer"
                                         candidate.certificates.singleCurrent == identity.fingerprintSha256 ->
@@ -459,10 +471,10 @@ private fun RotationDialog(
                         OutlinedTextField(fingerprint, { fingerprint = it }, label = { Text("Installed certificate SHA-256") })
                     }
                 }
-                FilterChip(selected = !existing, onClick = { existing = false }, label = { Text("Create new successor") })
-                FilterChip(selected = existing, enabled = owners.isNotEmpty(), onClick = { existing = true },
+                FilterChip(selected = !reuse, onClick = { existing = false }, label = { Text("Create new successor") })
+                FilterChip(selected = reuse, enabled = owners.isNotEmpty() && sharedUidApp == null, onClick = { existing = true },
                     label = { Text("Rotate to existing hybrid identity") })
-                if (existing) {
+                if (reuse) {
                     owners.forEach { item ->
                         Row {
                             RadioButton(selected = ownerId == item.id, onClick = { ownerId = item.id; shared = false })
@@ -476,9 +488,24 @@ private fun RotationDialog(
                     }
                 } else {
                     AlgorithmPicker(algorithm, KeyAlgorithm.classical) { algorithm = it }
-                    FilterChip(selected = hybrid, onClick = { hybrid = !hybrid }, label = { Text("Hybrid Post-Quantum") })
-                    if (hybrid) AlgorithmPicker(pq, KeyAlgorithm.hybridParameters, "Post-quantum parameter set") { pq = it }
-                    Text(if (hybrid) HYBRID_COMPATIBILITY else "Classical rotation starts at API 33.")
+                    FilterChip(selected = hybridMode, enabled = sharedUidApp == null, onClick = { hybrid = !hybrid },
+                        label = { Text("Hybrid Post-Quantum") })
+                    if (hybridMode) AlgorithmPicker(pq, KeyAlgorithm.hybridParameters, "Post-quantum parameter set") { pq = it }
+                    Text(if (hybridMode) HYBRID_COMPATIBILITY else "Classical rotation starts at API 33.")
+                }
+                if (sharedUidApp != null) {
+                    KeyValueRow("Shared UID", requireNotNull(sharedUidApp.sharedUserId))
+                    Text("This profile is reserved for ${sharedUidApp.packageName}. Review the UID in every profile " +
+                        "where the app is installed. This scan covers the current Android profile.")
+                    Text("The original certificate retains signature-permission trust. Verify a backup of the app's data " +
+                        "and rehearse the update before changing a work-profile manager.")
+                    Row {
+                        Checkbox(checked = approvedSharedUidApp == sharedUidApp.packageName,
+                            onCheckedChange = { checked ->
+                                approvedSharedUidApp = sharedUidApp.packageName.takeIf { checked }
+                            })
+                        Text("I reviewed the shared UID and its permission trust")
+                    }
                 }
                 if (selfUpdate) {
                     Text("Use a dedicated hybrid pair for APK Signer. If you share it, a compromise can authorize updates " +
@@ -496,11 +523,11 @@ private fun RotationDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = backedUp && proof != null && (!existing || owner != null && shared) &&
+                enabled = backedUp && proof != null && (!reuse || owner != null && shared) &&
                     (!selfUpdate || selfConfirmed) && !reading,
-                onClick = { onConfirm(algorithm, pq.takeIf { hybrid && !existing },
-                    owner.takeIf { existing }, requireNotNull(proof), existing && shared) },
-            ) { Text(if (existing) "Create signing profile" else "Create successor") }
+                onClick = { onConfirm(algorithm, pq.takeIf { hybridMode && !reuse },
+                    owner.takeIf { reuse }, requireNotNull(proof), reuse && shared) },
+            ) { Text(if (reuse) "Create signing profile" else "Create successor") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )

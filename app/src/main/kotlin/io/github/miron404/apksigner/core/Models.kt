@@ -110,6 +110,7 @@ data class IdentityMeta(
     val migration: MigrationProfile? = null,
     val keyOwnerId: String? = null,
     val packages: Set<String> = emptySet(),
+    val sharedUidScope: String? = null,
 ) {
     val hybridOwnerId: String? get() =
         if (migration?.postQuantum != null) keyOwnerId ?: id else null

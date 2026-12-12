@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$#" -ne 2 || ( "$1" != build && "$1" != verify ) ]]; then
+    echo "Usage: $0 build|verify FIXTURE_DIRECTORY" >&2
+    exit 2
+fi
+
+output="$(realpath -m "$2")"
+cd "$(dirname "$0")/.."
+fixture="$PWD/tools/shared-uid-test"
+package=io.github.miron404.apksigner.rotationtest
+admin="$package/.TestAdmin"
+
+build_fixtures() {
+    local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Set ANDROID_HOME or ANDROID_SDK_ROOT}}"
+    local platform="$sdk/platforms/android-35/android.jar" build_tools="$sdk/build-tools/37.0.0"
+    local classes="$output/classes/${package//./\/}"
+    mkdir -p "$output/classes" "$output/dex"
+    javac --release 8 -cp "$platform" -d "$output/classes" "$fixture/ProbeReceiver.java" "$fixture/TestAdmin.java"
+    "$build_tools/d8" --min-api 33 --lib "$platform" --output "$output/dex" \
+        "$classes/ProbeReceiver.class" "$classes/TestAdmin.class"
+    "$build_tools/aapt2" compile --dir "$fixture/res" -o "$output/resources.zip"
+    for version in 1 2 3; do
+        "$build_tools/aapt2" link -I "$platform" --manifest "$fixture/AndroidManifest.xml" \
+            --version-code "$version" -o "$output/payload-$version.apk" "$output/resources.zip"
+        zip -qj "$output/payload-$version.apk" "$output/dex/classes.dex"
+        "$build_tools/zipalign" -f 4 "$output/payload-$version.apk" "$output/unsigned-$version.apk"
+    done
+}
+
+probe() {
+    local user="$1"
+    shift
+    adb shell am broadcast --user "$user" --receiver-foreground -a "$package.PROBE" \
+        -n "$package/.ProbeReceiver" "$@"
+}
+
+check_state() {
+    local response="$1" version="$2" owner="$3" marker="$4" signer="$5"
+    echo "$response" >&2
+    [[ "$response" == *"version=$version profileOwner=$owner ownPermission=0 marker=$marker currentSha256=$signer"* ]] || return 1
+    sed -n 's/.*uid=\([0-9][0-9]*\) version=.*/\1/p' <<< "$response"
+}
+
+verify_update() {
+    [[ "$(adb shell getprop ro.kernel.qemu)" == 1 && "$(adb shell getprop ro.build.version.sdk)" == 37 ]]
+    local work_user source terminal personal_uid work_uid result
+    source="$(cat "$output/source.sha256")"
+    terminal="$(cat "$output/terminal.sha256")"
+    adb install --no-incremental --user 0 -t "$output/baseline.apk"
+    work_user="$(adb shell pm create-user --profileOf 0 --managed 'Rotation Test' | sed -n 's/^Success: created user id //p')"
+    [[ "$work_user" =~ ^[0-9]+$ ]]
+    adb shell cmd package install-existing --user "$work_user" "$package"
+    adb shell dpm set-profile-owner --user "$work_user" "$admin"
+    adb shell am start-user -w "$work_user"
+    personal_uid="$(check_state "$(probe 0 --es marker personal-data)" 1 false personal-data "$source")"
+    work_uid="$(check_state "$(probe "$work_user" --es marker work-data)" 1 true work-data "$source")"
+    [[ "$personal_uid" =~ ^[0-9]+$ && "$work_uid" =~ ^[0-9]+$ ]]
+    [[ "$work_uid" == "$((work_user * 100000 + personal_uid))" ]]
+
+    if result="$(adb install --no-incremental --user 0 -r -t "$output/without-permission.apk" 2>&1)"; then
+        echo 'The emulator accepted the control APK without permission capability' >&2
+        return 1
+    fi
+    echo "$result"
+    [[ "$result" == *INSTALL_FAILED_DUPLICATE_PERMISSION* ]]
+    check_state "$(probe "$work_user")" 1 true work-data "$source" >/dev/null
+
+    adb install --no-incremental --user 0 -r -t "$output/with-permission.apk"
+    [[ "$(check_state "$(probe 0)" 3 false personal-data "$terminal")" == "$personal_uid" ]]
+    [[ "$(check_state "$(probe "$work_user" --es profile_name Rotation-Updated)" 3 true work-data "$terminal")" == "$work_uid" ]]
+    adb shell pm list users | grep -q 'Rotation-Updated'
+    adb shell dpm list-owners | grep -q "$package"
+    echo 'Hybrid update preserved the UID, app data and managed profile control.'
+}
+
+case "$1" in
+    build) build_fixtures ;;
+    verify) verify_update ;;
+esac

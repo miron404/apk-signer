@@ -18,6 +18,7 @@ import io.github.miron404.apksigner.core.IdentityMeta
 import io.github.miron404.apksigner.core.KeyAlgorithm
 import io.github.miron404.apksigner.core.KeyMaterial
 import io.github.miron404.apksigner.core.SelfUpdate
+import io.github.miron404.apksigner.core.SharedUidMigration
 import io.github.miron404.apksigner.core.SigningMigration
 import io.github.miron404.apksigner.core.MasterKeyState
 import io.github.miron404.apksigner.core.NewIdentityRequest
@@ -230,12 +231,23 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         } == true
         require(owner == null || sharingConfirmed) { "Confirm the risks of sharing both hybrid keys" }
         require(!ownTarget || ownIdentity) { "Choose a hybrid identity separate from APK Signer's update keys" }
+        val sharedUidScope = (evidence as? RotationEvidence.Installed)?.takeIf { it.sharedUidConfirmed }
+            ?.application?.sharedUserId
 
         suspend fun verifyEvidence(): Set<String> = withContext(Dispatchers.IO) {
             val packageName = when (evidence) {
                 is RotationEvidence.Installed -> {
                     val app = requireNotNull(certificates.installed(evidence.application.packageName)) { "Application not visible" }
-                    require(app.sharedUserId == null && !app.requiresSplits) { "Shared UID or split installation requires separate review" }
+                    require(app.sharedUserId == sharedUidScope && !app.requiresSplits) {
+                        "Shared UID or split installation requires separate review"
+                    }
+                    if (sharedUidScope != null) {
+                        require(!ownIdentity && owner == null && hybrid != null &&
+                            app.versionCode == evidence.application.versionCode &&
+                            SharedUidMigration.canRotate(app, meta, android.os.Build.VERSION.SDK_INT)) {
+                            "Review the installed package and create a dedicated hybrid pair for its shared UID"
+                        }
+                    }
                     require(app.certificates?.matchesSource(meta) == true) { "The installed certificate or signing history changed" }
                     app.packageName
                 }
@@ -274,7 +286,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         verifyEvidence()
         confirmSensitiveOperation("Rotate signing key", meta.fingerprintSha256)
         val packages = verifyEvidence()
-        val successor = if (owner == null) vault.rotate(meta, algorithm, hybrid, packages)
+        val successor = if (owner == null) vault.rotate(meta, algorithm, hybrid, packages, sharedUidScope)
             else vault.rotateToExisting(meta, owner, packages)
         refresh()
         scanInstalled()
@@ -342,7 +354,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     // --- backup -------------------------------------------------------------------------------
 
     fun exportBackup(target: Uri, passphrase: CharArray) = run("Encrypting backup", onFinish = passphrase::wipe) {
-        val metas = vault.list()
+        val metas = vault.list(strict = true)
         if (metas.isEmpty()) error("There is nothing to back up")
         val portables = mutableListOf<PortableIdentity>()
         try {

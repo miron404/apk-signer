@@ -79,5 +79,5 @@ internal fun SharedIdentitySummary(
         profile.packages.sorted().forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
     }
     Text(HYBRID_COMPATIBILITY)
-    Text(SHARING_WARNING)
+    if (owner.sharedUidScope == null) Text(SHARING_WARNING)
 }

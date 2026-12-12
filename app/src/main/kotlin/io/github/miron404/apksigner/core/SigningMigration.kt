@@ -55,26 +55,29 @@ object SigningMigration {
     const val MAX_LINEAGE_BYTES = 256 * 1024
     private const val MAX_GENERATIONS = 32
 
-    private val capabilities = SigningCertificateLineage.SignerCapabilities.Builder(0)
+    private fun capabilities(preservePermissions: Boolean = false) = SigningCertificateLineage.SignerCapabilities.Builder(0)
         .setInstalledData(true)
         .setAuth(true)
+        .setPermission(preservePermissions)
         .build()
 
     fun extend(
         previous: LoadedKeyMaterial,
         successor: LoadedKeyMaterial,
         priorLineage: ByteArray?,
+        preservePermissions: Boolean = false,
     ): ByteArray {
+        require(!preservePermissions || priorLineage == null) { "Permission preservation requires the original signer" }
         KeyMaterial.requireMatchingKey(previous.privateKey, previous.chain.first())
         val parent = previous.lineageSigner()
         val child = successor.lineageSigner()
         val lineage = if (priorLineage == null) {
             SigningCertificateLineage.Builder(parent, child)
-                .setOriginalCapabilities(capabilities)
-                .setNewCapabilities(capabilities)
+                .setOriginalCapabilities(capabilities(preservePermissions))
+                .setNewCapabilities(capabilities())
                 .build()
         } else {
-            read(priorLineage).spawnDescendant(parent, child, capabilities)
+            read(priorLineage).spawnDescendant(parent, child, capabilities())
         }
         return lineage.bytes
     }
