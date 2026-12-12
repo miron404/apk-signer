@@ -64,7 +64,7 @@ verify_update() {
         return 1
     fi
     echo "$result"
-    [[ "$result" == *INSTALL_FAILED_DUPLICATE_PERMISSION* ]]
+    [[ "$result" == *"attempting to redeclare permission group $package.PROFILE"* ]]
     check_state "$(probe "$work_user")" 1 true work-data "$source" >/dev/null
 
     adb install --no-incremental --user 0 -r -t "$output/with-permission.apk"
