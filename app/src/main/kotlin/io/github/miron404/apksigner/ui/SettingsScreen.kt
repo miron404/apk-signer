@@ -186,6 +186,12 @@ fun SettingsScreen(model: VaultViewModel, onBack: () -> Unit) {
                     checked = state.lockOnLaunch,
                     onChange = model::setLockOnLaunch,
                 )
+                ToggleRow(
+                    title = "Allow screenshots",
+                    subtitle = "Lets screenshots and the recents thumbnail show certificate details and file names.",
+                    checked = state.allowScreenshots,
+                    onChange = model::setAllowScreenshots,
+                )
             }
 
             SectionCard("Hardware") {

@@ -49,6 +49,11 @@ class AppSettings(context: Context) : VaultSettings {
         get() = prefs.getBoolean(KEY_LOCK_ON_LAUNCH, true)
         set(value) = prefs.edit().putBoolean(KEY_LOCK_ON_LAUNCH, value).apply()
 
+    /** Allow screenshots and the recents thumbnail instead of setting FLAG_SECURE. */
+    var allowScreenshots: Boolean
+        get() = prefs.getBoolean(KEY_ALLOW_SCREENSHOTS, false)
+        set(value) = prefs.edit().putBoolean(KEY_ALLOW_SCREENSHOTS, value).apply()
+
     var defaultSchemes: SignatureSchemes
         get() = SignatureSchemes(
             v1 = prefs.getBoolean(KEY_V1, true),
@@ -78,6 +83,7 @@ class AppSettings(context: Context) : VaultSettings {
         const val KEY_TIMEOUT = "auth_timeout_seconds"
         const val KEY_ALLOW_CREDENTIAL = "auth_allow_device_credential"
         const val KEY_LOCK_ON_LAUNCH = "lock_on_launch"
+        const val KEY_ALLOW_SCREENSHOTS = "allow_screenshots"
         const val KEY_V1 = "scheme_v1"
         const val KEY_V2 = "scheme_v2"
         const val KEY_V3 = "scheme_v3"

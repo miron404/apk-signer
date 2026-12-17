@@ -29,8 +29,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Keep certificate details and file names out of screenshots and the recents thumbnail.
-        window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
 
         acceptIncomingApk(intent)
@@ -38,6 +36,16 @@ class MainActivity : ComponentActivity() {
         setContent {
             ApkSignerTheme {
                 val state by vaultModel.state.collectAsStateWithLifecycle()
+
+                // Keep certificate details and file names out of screenshots and the recents
+                // thumbnail unless the user explicitly enables screenshots in Settings.
+                androidx.compose.runtime.LaunchedEffect(state.allowScreenshots) {
+                    if (state.allowScreenshots) {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    } else {
+                        window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+                    }
+                }
 
                 val lifecycleOwner = LocalLifecycleOwner.current
                 DisposableEffect(lifecycleOwner) {

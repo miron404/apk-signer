@@ -9,7 +9,6 @@ import androidx.lifecycle.viewModelScope
 import io.github.miron404.apksigner.container
 import io.github.miron404.apksigner.core.ApkCertificateEvidence
 import io.github.miron404.apksigner.core.ApplicationCertificates
-import io.github.miron404.apksigner.core.MigrationStatus
 import io.github.miron404.apksigner.core.SigningProfiles
 import io.github.miron404.apksigner.core.ApkInfo
 import io.github.miron404.apksigner.core.ApkSigningService
@@ -184,18 +183,8 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
             if (current.automatic) require(choices.any { it.id == identity.id }) {
                 "Select an explicit identity if a trustworthy profile cannot be resolved"
             }
-            if (evidence != null && !evidence.report.unsigned && profile.postQuantum != null && !current.selfUpdate) {
-                require(choices.any { it.id == identity.id }) {
-                    "The signed APK does not match this hybrid profile's source or terminal signing history"
-                }
-            }
             if (profileApp != null) {
-                val status = SigningProfiles.status(profileApp, identity, Build.VERSION.SDK_INT)
-                require(status in setOf(MigrationStatus.Completed, MigrationStatus.Hybrid, MigrationStatus.Classical,
-                    MigrationStatus.ProfileCreated, MigrationStatus.UpdateRequired) &&
-                    !profileApp.requiresSplits) {
-                    "The selected signing history does not match this installed application"
-                }
+                require(!profileApp.requiresSplits) { "The installed app uses split APKs" }
             }
         }
         if (profileApp != null) withContext(Dispatchers.IO) {

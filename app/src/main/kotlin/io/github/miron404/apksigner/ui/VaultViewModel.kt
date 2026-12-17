@@ -38,6 +38,7 @@ data class VaultUiState(
     val identities: List<IdentityMeta> = emptyList(),
     val masterKey: MasterKeyState = MasterKeyState(false, false, AuthPolicy.DEFAULT),
     val lockOnLaunch: Boolean = true,
+    val allowScreenshots: Boolean = false,
     val unlocked: Boolean = false,
     /** Set when the lock screen should raise the system prompt without waiting for a tap. */
     val promptPending: Boolean = false,
@@ -81,6 +82,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 identities = vault.list(),
                 masterKey = vault.state(),
                 lockOnLaunch = settings.lockOnLaunch,
+                allowScreenshots = settings.allowScreenshots,
                 installedFingerprint = runCatching { selfUpdate.installed().fingerprint }.getOrNull(),
             )
         }
@@ -140,6 +142,11 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         _state.update {
             it.copy(lockOnLaunch = enabled, unlocked = it.unlocked || !enabled, promptPending = false)
         }
+    }
+
+    fun setAllowScreenshots(enabled: Boolean) {
+        settings.allowScreenshots = enabled
+        _state.update { it.copy(allowScreenshots = enabled) }
     }
 
     // --- identities ---------------------------------------------------------------------------
