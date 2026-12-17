@@ -82,8 +82,8 @@ fun SignScreen(vaultModel: VaultViewModel, signModel: SignViewModel, onBack: () 
                 else -> "Sign with a rotated identity?"
             },
             body = if (self) {
-                "Keep a verified encrypted backup before proceeding. APK Signer checks the installed certificate, " +
-                    "version code, and the output's update lineage for this device. Install the result as an update." +
+                "Keep a verified encrypted backup before proceeding. APK Signer checks the installed certificate " +
+                    "and the output's update lineage for this device. Install the result as an update." +
                     if (selected.migration?.postQuantum != null) " A dedicated hybrid pair limits the impact of compromise." else ""
             } else if (selected.sharedUidScope != null) {
                 "The update targets ${selected.packages.singleOrNull()} and keeps signature-permission trust " +

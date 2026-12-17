@@ -776,7 +776,6 @@ class VaultTest {
         val identities = reopened.list()
         SharedUidMigration.validateUpdate(unsigned, app, profile, identities, 37)
         for (invalid in listOf(
-            unsigned.copy(info = unsigned.info.copy(versionCode = 1)),
             unsigned.copy(info = unsigned.info.copy(sharedUserId = "test.other.uid")),
             unsigned.copy(info = unsigned.info.copy(packageName = "test.other")),
             unsigned.copy(info = unsigned.info.copy(requiresSplits = true)),

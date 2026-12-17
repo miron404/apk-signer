@@ -45,7 +45,6 @@ internal object SharedUidMigration {
             matchesPackage(identity, apk.info.packageName, apk.info.sharedUserId)) {
             "Select the dedicated signing profile for this package and shared UID"
         }
-        require(apk.info.versionCode > installed.versionCode) { "APK version code must exceed the installed version" }
         val status = SigningProfiles.status(installed, identity, sdk)
         require(status == MigrationStatus.UpdateRequired || status == MigrationStatus.Completed) {
             "The installed signing certificate and history do not match this profile"

@@ -32,7 +32,6 @@ class SelfUpdate(private val context: Context) {
 
     fun checkCandidate(apk: File, info: ApkInfo, installed: Installed) {
         require(!info.requiresSplits) { "Self-update requires a standalone APK" }
-        require(info.versionCode > installed.versionCode) { "Self-update must increase the installed version code" }
         require(info.minSdkVersion <= Build.VERSION.SDK_INT) { "Self-update requires a newer Android version" }
         require(!info.debuggable || installed.debuggable) { "The installed release requires a non-debuggable update" }
         val archive = context.packageManager.getPackageArchiveInfo(apk.path, 0)

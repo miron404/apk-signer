@@ -206,7 +206,7 @@ class BulkMigrationViewModel(application: Application) : AndroidViewModel(applic
                 SignOptions(SignatureSchemes(v1 = true, v2 = true, v3 = true, v4 = false)))
             val current = recheck(item)
             withContext(Dispatchers.IO) {
-                require(current.versionCode < evidence.info.versionCode) { "Installed version changed during signing" }
+                require(current.versionCode == installed.versionCode) { "Installed version changed during signing" }
                 certificates.checkUpdatePermissions(evidence.info, current, profile)
                 require(ApkSigningService.inspect(output) == evidence.info) { "APK manifest changed during signing" }
                 val verified = SigningProfiles.verifyOutput(output, null, profile, Build.VERSION.SDK_INT, current)

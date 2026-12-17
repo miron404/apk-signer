@@ -117,7 +117,6 @@ object SigningProfiles {
         require(!installed.requiresSplits) { "The installed app uses split APKs" }
         require(installed.sharedUserId == null && evidence.info.sharedUserId == null) { "Shared UID requires separate review" }
         require(evidence.info.packageName == installed.packageName) { "APK package does not match the installed app" }
-        require(evidence.info.versionCode > installed.versionCode) { "APK version code must exceed the installed version" }
         require(matchesSource(evidence, source) && installed.certificates?.matchesSource(source) == true) {
             "The APK and installed app must have the source's current signer and signing history"
         }

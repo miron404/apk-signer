@@ -106,7 +106,6 @@ fun BulkMigrationScreen(vaultModel: VaultViewModel, model: BulkMigrationViewMode
                             inputs.size > 1 -> "Several APK versions selected"
                             inputs.singleOrNull()?.error != null -> requireNotNull(inputs.single().error)
                             input == null -> "No APK selected for this package"
-                            input.info.versionCode <= entry.app.versionCode -> "APK version code must exceed the installed version"
                             !SigningProfiles.matchesSource(input, entry.source) -> "APK certificate or signing history mismatch"
                             else -> "APK version code ${input.info.versionCode} · minimum API ${input.info.minSdkVersion}"
                         })
@@ -203,7 +202,7 @@ fun BulkMigrationScreen(vaultModel: VaultViewModel, model: BulkMigrationViewMode
                             evidence.certificates?.singleCurrent?.let { LabeledValue("Source certificate SHA-256", it, monospace = true) }
                         }
                     }
-                    Text("Choose a standalone build with a higher version code for each installed app you want to update.")
+                    Text("Choose a standalone build for each installed app you want to update.")
                 }
             }
             item {
